@@ -6,7 +6,7 @@
 # Legs that need OCR, HDFC, S3 or mail get the compose.mock.yml overlay: one
 # mock-server container fakes the providers (functional-test/mock_server).
 #
-# Runners, not one runner per leg: the plan packs the legs into about 11 runners
+# Runners, not one runner per leg: the plan packs the legs into about 25 runners
 # (.github/actions/e2e_pack; the minutes per leg are in
 # .github/e2e/web_e2e_units.json). A runner brings up one stack and runs its
 # legs one after another (.github/e2e/run_units.sh): per leg its seeds, its
@@ -205,9 +205,10 @@ jobs:
           echo "passed=$passed" >>"$GITHUB_OUTPUT"
           echo "Already passed on this commit: ${passed:-none}"
 
-      # cap: minutes of legs per runner. With ~3 minutes of stack setup, a
-      # runner ends in about 20 minutes, about as long as the longest leg
-      # (driver_advance, 17 minutes) on a runner of its own.
+      # cap: minutes of legs per runner. A runner adds about 3.5 minutes of
+      # stack setup and 1.5 of compile. 10 is about the longest single leg, so a
+      # smaller cap adds runners without ending sooner. A leg over the cap gets
+      # a runner of its own.
       - name: Pack the legs into runners
         id: pack
         uses: ./.github/actions/e2e_pack
@@ -217,7 +218,7 @@ jobs:
           units_file: .github/e2e/web_e2e_units.json
           passed: ${{ inputs.record != true && steps.passed.outputs.passed || '' }}
           box_legs: ${{ vars.E2E_BOX_LEGS || '[]' }}
-          cap: '17.5'
+          cap: '10'
 
       - name: Show the plan
         env:
@@ -249,7 +250,7 @@ jobs:
     # runners of their own. The box never falls back to GitHub: if it is down,
     # set the variable to [].
     runs-on: ${{ matrix.box && 'ww-e2e' || 'ubuntu-24.04' }}
-    # About 20 minutes normally. Each leg's Patrol run has its own limit
+    # About 15 minutes normally. Each leg's Patrol run has its own limit
     # (run_units.sh), so one hung leg ends as red and the rest still run.
     # A recording takes longer: each test also writes its coverage.
     timeout-minutes: ${{ inputs.record && 180 || 90 }}

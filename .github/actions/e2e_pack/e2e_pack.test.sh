@@ -168,6 +168,22 @@ n=$(printf '%s\n' "$real" | jq length)
 out=$(pack "$real" "$NOS" '{}')
 check "all $n real journeys packed" "$n" "$(printf '%s\n' "$out" | jq '[.[].units[]] | length')"
 
+echo "legs with no minutes"
+# warned <passed> <units_json>: the ids the warning names, or "none"
+warned() {
+  pack "$J" "$NOS" "$2" "$1" >/dev/null
+  local line
+  line=$(sed -n 's/^::warning title=E2E legs with no minutes::Packed as 5 minutes each: \(.*\)\. Add them.*/\1/p' "$TMP/err")
+  echo "${line:-none}"
+}
+check "named in a warning, also with only a flag" "journey.b journey.e" "$(warned "" '{"journey.a":{"minutes":1},"journey.b":{"first":true},"journey.c":{"minutes":1},"journey.d":{"minutes":1}}')"
+check "a passed leg is not named" "none" "$(warned "journey.b journey.c journey.d journey.e" '{"journey.a":{"minutes":1}}')"
+printf '{}\n' >"$TMP/units.json"
+check "the warning does not fail the step nor reach stdout" "0 2" "$(out=$(bash "$SCRIPT" "$J" "$NOS" "$TMP/units.json" 2>/dev/null); echo "$? $(printf '%s\n' "$out" | grep -c .)")"
+# Every leg of the real journeys file has its minutes.
+missing=$(jq -r --slurpfile u "$HERE/../../e2e/web_e2e_units.json" '[.[] | "journey." + .name | select($u[0][.].minutes == null)] | join(" ")' "$HERE/../../legs/web_journeys.json")
+check "real journeys all have minutes" "" "$missing"
+
 echo "errors"
 ERRS=(
   'not an object|[1,2]'

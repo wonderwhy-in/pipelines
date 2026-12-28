@@ -14,10 +14,10 @@
 #                means no suites.
 # units_file     a JSON object keyed by unit id (journey.<name>, suite.<leg>):
 #                {"journey.x": {"minutes": 16.4, "first": true, "alone": false}}
-#                minutes: number > 0 (default 5). first: this unit runs first in
-#                its bin, one per bin (default false). alone: its own bin
-#                (default false). Any other field is an error. Ids that are not
-#                picked this run are ignored.
+#                minutes: number > 0 (default 5, with a warning). first: this
+#                unit runs first in its bin, one per bin (default false). alone:
+#                its own bin (default false). Any other field is an error. Ids
+#                that are not picked this run are ignored.
 # passed         space-separated unit ids that already passed on this commit; dropped.
 # box_legs_json  JSON list of leg names (journey names, suite legs) that must run
 #                on the self-hosted box. Default [].
@@ -32,6 +32,9 @@
 #   - inside a bin: the first unit, then minutes descending, then id
 #   - bins are numbered "1".."N": box=false before true, then mock=false before
 #     true, then in creation order
+#
+# A packed unit with no minutes is named in a ::warning:: on stderr: its real
+# time may be far from 5, and one runner then takes much too long.
 #
 # Prints two GITHUB_OUTPUT lines:
 #   bins=<compact JSON list>; each bin is
@@ -56,7 +59,7 @@ if [ ! -f "$units_file" ]; then
   exit 1
 fi
 
-jq -nr \
+out=$(jq -nr \
   --argjson journeys "$journeys" \
   --argjson suites "$suites" \
   --argjson box "$box_legs" \
@@ -173,4 +176,12 @@ jq -nr \
   | if ($bins | length) == 0 then "bins=[{\"bin\":\"none\"}]", "has_bins=false"
     else "bins=\($bins | tojson)", "has_bins=true"
     end
-'
+')
+printf '%s\n' "$out"
+
+# stderr: stdout is the step's output file.
+unknown=$(printf '%s\n' "$out" | sed -n 's/^bins=//p' | jq -r --slurpfile units "$units_file" '
+  [.[].units[]?.id | select($units[0][.].minutes == null)] | sort | join(" ")')
+if [ -n "$unknown" ]; then
+  echo "::warning title=E2E legs with no minutes::Packed as 5 minutes each: $unknown. Add them to the units file." >&2
+fi
