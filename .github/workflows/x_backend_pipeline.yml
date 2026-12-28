@@ -145,6 +145,15 @@ jobs:
         run: |
           if grep -q '"lint:views"' package.json; then bun run lint:views
           else echo "No lint:views script on this branch, skipped"; fi
+      # A write from one backend module into another, or an id column of another module, needs a line
+      # in backend/scripts/module-links/links.txt that names its repair job or says why it needs none.
+      # A new one without a line fails here. The number of open lines may only go down.
+      - name: Links between modules
+        if: matrix.part == 'build'
+        working-directory: wonderWhy/backend
+        run: |
+          if grep -q '"lint:module-links"' package.json; then bun run lint:module-links
+          else echo "No lint:module-links script on this branch, skipped"; fi
 
   unit_test:
     needs: find_latest_version
