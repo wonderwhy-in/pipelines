@@ -41,10 +41,18 @@ jobs:
           echo "latest_version=$latest_version" >> $GITHUB_OUTPUT
           echo "Resolved ${{ inputs.branch }} to $latest_version"
 
+  # Two parts of about the same length, side by side. A new check goes in one of
+  # them, with that part in its "if". deploy_qa waits for both.
   lint:
     needs: find_latest_version
     if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' lint ') }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # style: prettier and eslint. build: the build and every other check.
+        part: [style, build]
+    name: lint (${{ matrix.part }})
     steps:
       - uses: actions/checkout@v5
         with:
@@ -67,10 +75,17 @@ jobs:
           key: ${{ runner.os }}-bun-${{ hashFiles('wonderWhy/backend/bun.lock') }}
           restore-keys: ${{ runner.os }}-bun-
       - working-directory: wonderWhy/backend
+        run: bun install --frozen-lockfile
+      - name: Format and lint
+        if: matrix.part == 'style'
+        working-directory: wonderWhy/backend
         run: |
-          bun install --frozen-lockfile
           bun run format
           bun run lint
+      - name: Build and version check
+        if: matrix.part == 'build'
+        working-directory: wonderWhy/backend
+        run: |
           bun run build
           bun run checkVersion
       # Separate step, not folded into `bun run lint`: that lint sits exactly on its
@@ -79,12 +94,14 @@ jobs:
       # in the tree and fails only on a new one. Runs after build so a red build reports
       # first; ~30s.
       - name: N+1 lint
+        if: matrix.part == 'build'
         working-directory: wonderWhy/backend
         run: bun run lint:n-plus-one
       # Same shape as the N+1 step, and separate for the same reason: its own --max-warnings
       # budget grandfathers the endpoints that already take an id list in the URL and fails only
       # when a new one is added.
       - name: ID-list-in-URL lint
+        if: matrix.part == 'build'
         working-directory: wonderWhy/backend
         run: bun run lint:id-list-query
       # Same shape again: its own --max-warnings budget grandfathers the raw queries already in the
@@ -92,12 +109,14 @@ jobs:
       # Raw SQL bypasses the tenant-filter Prisma extension, which is how the tyre report leaked
       # across tenants.
       - name: Tenant-scope (raw query) lint
+        if: matrix.part == 'build'
         working-directory: wonderWhy/backend
         run: bun run lint:tenant-scope
       # Zero budget: a $transaction([...]) batch whose length depends on data (rows.map(...), a spread,
       # an array pushed to in a loop) gets a new ~6 MB cached query plan on every run in Prisma 7.10.
       # That leaked the prod backend heap to its cap; use an interactive transaction instead.
       - name: Data-sized $transaction batch lint
+        if: matrix.part == 'build'
         working-directory: wonderWhy/backend
         run: bun run lint:transaction-batch
       # Same ratchet shape: its own --max-warnings budget grandfathers the raw 19800 offsets,
@@ -106,12 +125,14 @@ jobs:
       # is in IST, so a wrong offset looks right locally; this is the check that does not depend on
       # the zone. See docs/epoch/convention.md.
       - name: Epoch / time zone lint
+        if: matrix.part == 'build'
         working-directory: wonderWhy/backend
         run: bun run lint:epoch
       # Dates are stored as Int epoch seconds. The DateTime columns that already exist are named in
       # backend/prisma/epoch-column-debt.txt (createdAt / updatedAt are exempt for now); a new
       # DateTime column fails here by name. The list may only shrink.
       - name: Epoch-only date columns (Prisma schema)
+        if: matrix.part == 'build'
         working-directory: wonderWhy/backend
         run: bun run lint:epoch-columns
       # An analytics view that copies a rule from app code names the file and its hash in a
@@ -119,6 +140,7 @@ jobs:
       # is checked and the line refreshed with `bun run lint:views --write`. A branch made before
       # the script existed skips the step instead of failing.
       - name: Analytics view copies
+        if: matrix.part == 'build'
         working-directory: wonderWhy/backend
         run: |
           if grep -q '"lint:views"' package.json; then bun run lint:views
@@ -132,9 +154,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # subContracts (split 5 ways for runtime, coverage scoped per folder)
-          - name: subContracts-controller
-            cmd: 'bun run test --coverage.include="src/subContracts/controller/**" src/subContracts/controller'
+          # subContracts (split 7 ways for runtime, coverage scoped per folder)
+          # controller is split by first letter, like models below.
+          - name: subContracts-controller-a-i
+            cmd: 'bun run test --coverage.include="src/subContracts/controller/[a-iA-I]*.ts" --coverage.include="src/subContracts/controller/[a-iA-I]*/**" src/subContracts/controller/a src/subContracts/controller/b src/subContracts/controller/c src/subContracts/controller/d src/subContracts/controller/e src/subContracts/controller/f src/subContracts/controller/g src/subContracts/controller/h src/subContracts/controller/i'
+          - name: subContracts-controller-j-z
+            cmd: 'bun run test --coverage.include="src/subContracts/controller/[j-zJ-Z]*.ts" --coverage.include="src/subContracts/controller/[j-zJ-Z]*/**" src/subContracts/controller/j src/subContracts/controller/k src/subContracts/controller/l src/subContracts/controller/m src/subContracts/controller/n src/subContracts/controller/o src/subContracts/controller/p src/subContracts/controller/q src/subContracts/controller/r src/subContracts/controller/s src/subContracts/controller/t src/subContracts/controller/u src/subContracts/controller/v src/subContracts/controller/w src/subContracts/controller/x src/subContracts/controller/y src/subContracts/controller/z'
           # models is split by first letter, so a new folder always has a job. A path
           # filter is the start of a name, upper or lower case.
           # testFactory only builds test data for both halves, so it has no coverage floor.
@@ -180,8 +205,13 @@ jobs:
             cmd: 'bun run test --coverage.include="src/tenants/**" src/tenants'
           - name: tyre
             cmd: 'bun run test --coverage.include="src/tyre/**" src/tyre'
-          - name: vehicleService
-            cmd: 'bun run test --coverage.include="src/vehicleService/**" src/vehicleService'
+          # vehicleService is split by first letter too. d-q holds domain and models,
+          # whose tests take most of the time; keep the two folders together, as
+          # each is also covered by the other's tests.
+          - name: vehicleService-d-q
+            cmd: 'bun run test --coverage.include="src/vehicleService/[d-qD-Q]*.ts" --coverage.include="src/vehicleService/[d-qD-Q]*/**" src/vehicleService/d src/vehicleService/e src/vehicleService/f src/vehicleService/g src/vehicleService/h src/vehicleService/i src/vehicleService/j src/vehicleService/k src/vehicleService/l src/vehicleService/m src/vehicleService/n src/vehicleService/o src/vehicleService/p src/vehicleService/q'
+          - name: vehicleService-a-c-r-z
+            cmd: 'bun run test --coverage.include="src/vehicleService/[a-cr-zA-CR-Z]*.ts" --coverage.include="src/vehicleService/[a-cr-zA-CR-Z]*/**" src/vehicleService/a src/vehicleService/b src/vehicleService/c src/vehicleService/r src/vehicleService/s src/vehicleService/t src/vehicleService/u src/vehicleService/v src/vehicleService/w src/vehicleService/x src/vehicleService/y src/vehicleService/z'
           - name: whatsapp
             cmd: 'bun run test --coverage.include="src/whatsapp/**" src/whatsapp'
           - name: root
@@ -224,7 +254,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     name: Unit Tests (everything else ${{ matrix.shard }}/${{ strategy.job-total }})
     # Some ledger tests create an AWS client on import, which needs a region.
     # Dev machines get it from .env.test. No credentials: nothing can reach AWS.
@@ -261,7 +291,7 @@ jobs:
           shards: ${{ strategy.job-total }}
 
   # Real routes, controllers, models and a real Postgres; only other systems are mocked.
-  # Every test deletes all rows, so this job owns a throwaway database. The image matches
+  # Every test deletes all rows, so each shard owns a throwaway database. The image matches
   # the db service in wonderWhy/compose.yml. INTEGRATION_TESTS turns the vitest
   # `integration` project on: without it the project does not exist, because the unit
   # test jobs above (and the commit hook) have no Postgres.
@@ -270,7 +300,11 @@ jobs:
     if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' integration ') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    name: Integration Tests
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    name: Integration Tests (${{ matrix.shard }}/${{ strategy.job-total }})
     services:
       postgres:
         image: postgres:18.6-alpine3.24
@@ -310,7 +344,7 @@ jobs:
         run: bun install --frozen-lockfile
       # globalSetup runs `prisma migrate deploy` on the empty database before the first test
       - working-directory: wonderWhy/backend
-        run: bun run trun --project integration
+        run: bun run trun --project integration --shard=${{ matrix.shard }}/${{ strategy.job-total }}
 
   # Which functional legs run: every leg in .github/legs/backend_functional.json,
   # or only the ones the "only" input names.
