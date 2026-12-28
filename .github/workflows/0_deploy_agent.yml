@@ -1,0 +1,198 @@
+name: "0_Deploy_Agent"
+run-name: Deploy_Agents_-_${{ inputs.branch || 'main' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'wonderWhy branch to build/test/deploy'
+        required: true
+        type: string
+        default: main
+  # 1_Branch_Check calls this with tests_only: true, so only verify runs.
+  # A manual run has no tests_only input, and !null is true, so it deploys as before.
+  workflow_call:
+    inputs:
+      branch:
+        description: 'wonderWhy commit or branch to test'
+        required: true
+        type: string
+      tests_only:
+        description: 'Skip every deploy job'
+        type: boolean
+        default: false
+
+jobs:
+  # Lint, typecheck and test ONCE. Each deploy below only builds and ships its
+  # agent. No build output is stored as a run artifact (public repo).
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      agents: ${{ steps.agents.outputs.agents }}
+    steps:
+      - name: Check out agents/ folder
+        uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          path: wonderWhy
+          ref: ${{ inputs.branch }}
+          fetch-depth: 1
+          sparse-checkout: 'agents'
+          sparse-checkout-cone-mode: false
+
+      - id: version
+        working-directory: wonderWhy
+        run: |
+          version=$(git rev-parse HEAD)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Resolved ${{ inputs.branch }} to $version"
+
+      # The one list of deployed zip agents. Add a new agent here once its Lambda
+      # exists and it has fixtures/smoke/<agent>.json + .jq. Image agents
+      # (document-render, signal-alerts) are not in it: they deploy in the image jobs below.
+      # Nor is incident-analyst, a prod-only zip agent with its own job below.
+      - id: agents
+        run: echo 'agents=["detect-lat-long","gps-visits","fuel-reconcile","captcha-ocr","truck-positions","classify-scrap-part","data-assistant","data-query","document-template","email-inbound","classify-document"]' >> "$GITHUB_OUTPUT"
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('wonderWhy/agents/bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+
+      - name: Install dependencies
+        working-directory: wonderWhy/agents
+        run: bun install --frozen-lockfile
+
+      - name: Lint
+        working-directory: wonderWhy/agents
+        run: bun run lint
+
+      - name: Typecheck
+        working-directory: wonderWhy/agents
+        run: bunx tsc --noEmit
+
+      - name: Unit + golden tests
+        working-directory: wonderWhy/agents
+        run: bun test
+
+      - name: Every agent has smoke fixtures
+        working-directory: wonderWhy/agents
+        run: |
+          for agent in $(echo '${{ steps.agents.outputs.agents }}' | jq -r '.[]') document-render signal-alerts incident-analyst; do
+            test -f "fixtures/smoke/$agent.json" && test -f "fixtures/smoke/$agent.jq"
+          done
+
+  deploy_qa:
+    needs: verify
+    if: ${{ !inputs.tests_only }}
+    strategy:
+      fail-fast: false
+      matrix:
+        agent: ${{ fromJSON(needs.verify.outputs.agents) }}
+    uses: ./.github/workflows/x_deploy_base_agent.yml
+    with:
+      versionToBuild: ${{ needs.verify.outputs.version }}
+      environment: qa
+      agent: ${{ matrix.agent }}
+      functionName: wondermove-agent-${{ matrix.agent }}
+      artifactBucket: test1-v5.wondermove.in
+    secrets:
+      REPO_TOKEN: ${{ secrets.REPO_READ_TOKEN }}
+      AWS_ACCESS_KEY: ${{ secrets.AWS_ACCESS_KEY }}
+      AWS_SECRET_KEY: ${{ secrets.AWS_SECRET_KEY }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+
+  # document-render is a container image (headless Chromium), not a zip.
+  deploy_qa_image:
+    needs: verify
+    if: ${{ !inputs.tests_only }}
+    uses: ./.github/workflows/x_deploy_base_agent_image.yml
+    with:
+      versionToBuild: ${{ needs.verify.outputs.version }}
+      environment: qa
+      agent: document-render
+      functionName: wondermove-agent-document-render
+    secrets:
+      REPO_TOKEN: ${{ secrets.REPO_READ_TOKEN }}
+      AWS_ACCESS_KEY: ${{ secrets.AWS_ACCESS_KEY }}
+      AWS_SECRET_KEY: ${{ secrets.AWS_SECRET_KEY }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+
+  # Prod starts only when every agent passed QA.
+  deploy_prod:
+    needs: [verify, deploy_qa, deploy_qa_image]
+    if: ${{ !inputs.tests_only }}
+    strategy:
+      fail-fast: false
+      matrix:
+        agent: ${{ fromJSON(needs.verify.outputs.agents) }}
+    uses: ./.github/workflows/x_deploy_base_agent.yml
+    with:
+      versionToBuild: ${{ needs.verify.outputs.version }}
+      environment: magnum
+      agent: ${{ matrix.agent }}
+      functionName: wondermove-agent-${{ matrix.agent }}
+      artifactBucket: magnum.ap-south-1
+    secrets:
+      REPO_TOKEN: ${{ secrets.REPO_READ_TOKEN }}
+      AWS_ACCESS_KEY: ${{ secrets.AWS_ACCESS_KEY }}
+      AWS_SECRET_KEY: ${{ secrets.AWS_SECRET_KEY }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+
+  deploy_prod_image:
+    needs: [verify, deploy_qa, deploy_qa_image]
+    if: ${{ !inputs.tests_only }}
+    uses: ./.github/workflows/x_deploy_base_agent_image.yml
+    with:
+      versionToBuild: ${{ needs.verify.outputs.version }}
+      environment: magnum
+      agent: document-render
+      functionName: wondermove-agent-document-render
+    secrets:
+      REPO_TOKEN: ${{ secrets.REPO_READ_TOKEN }}
+      AWS_ACCESS_KEY: ${{ secrets.AWS_ACCESS_KEY }}
+      AWS_SECRET_KEY: ${{ secrets.AWS_SECRET_KEY }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+
+  # Prod only: the test account has no critical alerts queue. x86_64 (signal-cli's binary).
+  deploy_prod_signal_alerts:
+    needs: [verify, deploy_qa, deploy_qa_image]
+    if: ${{ !inputs.tests_only }}
+    uses: ./.github/workflows/x_deploy_base_agent_image.yml
+    with:
+      versionToBuild: ${{ needs.verify.outputs.version }}
+      environment: magnum
+      agent: signal-alerts
+      functionName: wondermove-agent-signal-alerts
+      runner: ubuntu-26.04
+      startCheck: true
+    secrets:
+      REPO_TOKEN: ${{ secrets.REPO_READ_TOKEN }}
+      AWS_ACCESS_KEY: ${{ secrets.AWS_ACCESS_KEY }}
+      AWS_SECRET_KEY: ${{ secrets.AWS_SECRET_KEY }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+
+  # Prod only: the test account has no incident analysis queue.
+  deploy_prod_incident_analyst:
+    needs: [verify, deploy_qa, deploy_qa_image]
+    if: ${{ !inputs.tests_only }}
+    uses: ./.github/workflows/x_deploy_base_agent.yml
+    with:
+      versionToBuild: ${{ needs.verify.outputs.version }}
+      environment: magnum
+      agent: incident-analyst
+      functionName: wondermove-agent-incident-analyst
+      artifactBucket: magnum.ap-south-1
+    secrets:
+      REPO_TOKEN: ${{ secrets.REPO_READ_TOKEN }}
+      AWS_ACCESS_KEY: ${{ secrets.AWS_ACCESS_KEY }}
+      AWS_SECRET_KEY: ${{ secrets.AWS_SECRET_KEY }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}

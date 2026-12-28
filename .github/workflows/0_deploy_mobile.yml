@@ -1,0 +1,765 @@
+name: "0_Deploy_Mobile"
+run-name: Deploy_Mobile_-_${{ inputs.branch || 'main' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'wonderWhy branch to build/test/deploy'
+        required: true
+        type: string
+        default: main
+  # 1_Branch_Check calls this with tests_only: true: lint, unit tests and the
+  # Android E2E run; nothing goes to the stores.
+  # A manual run has no tests_only input, and !null is true, so it deploys as before.
+  workflow_call:
+    inputs:
+      branch:
+        description: 'wonderWhy commit or branch to test'
+        required: true
+        type: string
+      tests_only:
+        description: 'Skip every store deploy job'
+        type: boolean
+        default: false
+      # 1_Branch_Check's plan: lint, unit, e2e:<leg> (legs in
+      # .github/legs/android_e2e.json), suite:<leg>; e2e:* and suite:* = every
+      # leg of that kind.
+      only:
+        description: 'Space-separated jobs and legs to run; empty = all'
+        type: string
+        default: ''
+
+jobs:
+  find_latest_version:
+    runs-on: ubuntu-latest
+    outputs:
+      latest_version: ${{ steps.get_version.outputs.latest_version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          ref: ${{ inputs.branch || 'main' }}
+          fetch-depth: 1
+          sparse-checkout: '.gitignore'
+          sparse-checkout-cone-mode: false
+      - id: get_version
+        run: |
+          latest_version=$(git log -1 --format=%H)
+          echo "latest_version=$latest_version" >> $GITHUB_OUTPUT
+          echo "Resolved ${{ inputs.branch || 'main' }} to $latest_version"
+
+  lint:
+    needs: find_latest_version
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' lint ') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          fetch-depth: 1
+          ref: ${{ needs.find_latest_version.outputs.latest_version }}
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.2
+
+      - name: Bootstrap melos workspace
+        run: |
+          cd flutter
+          dart pub get
+          dart run melos bootstrap
+
+      - name: Check formatting
+        run: |
+          cd flutter/apps/wondermove_mobile
+          dart format --output=none --set-exit-if-changed .
+
+      - name: Analyze
+        run: |
+          cd flutter/apps/wondermove_mobile
+          flutter analyze
+
+      - name: Check test mocking (HTTP-level only, no state-level mocks)
+        run: |
+          cd flutter/packages/test_lints && dart pub get
+          dart run bin/check.dart ../../apps/wondermove_mobile/test
+
+      # Epoch / time zone rules (docs/epoch/convention.md): a picked date becomes
+      # an epoch only through dateTimeToIstEpoch. Per-file baseline that may only
+      # shrink; a new raw conversion fails and names the line.
+      - name: Check epoch / time zone rules
+        run: |
+          cd flutter/apps/wondermove_mobile
+          dart run ../../packages/test_lints/bin/epoch_check.dart \
+            lib --baseline epoch_baseline.txt
+
+  unit_test:
+    needs: find_latest_version
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' unit ') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          fetch-depth: 1
+          ref: ${{ needs.find_latest_version.outputs.latest_version }}
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.2
+
+      - name: Bootstrap melos workspace
+        run: |
+          cd flutter
+          dart pub get
+          dart run melos bootstrap
+
+      - name: Run tests
+        run: |
+          cd flutter/apps/wondermove_mobile
+          flutter test
+
+  # Android E2E — every mobile Patrol suite, on a real emulator, against
+  # OFFLINE mocks. The legs (.github/legs/android_e2e.json) run in parallel, each
+  # on its own runner with its own stack and seed (fail-fast off, so one red leg
+  # never cancels the other):
+  #   - journeys:     the driver and operations journeys (seed_mobile.dart)
+  #   - driver_check: Driver Check, getting in then leaving, for a normal
+  #                   company (seed_driver_check.dart)
+  # android_suite_plan picks them (all, or the ones the "only" input names).
+  # Runs alongside lint and unit_test — it does not wait for lint. It does NOT gate the beta deploys (beta ships to testers
+  # regardless); it gates the two production promotions — a red leg blocks
+  # promote_android/promote_ios.
+  #
+  # Topology: the backend stack runs in docker with nginx published on :80. The
+  # emulator runs on the same runner and reaches it through
+  # `adb reverse tcp:8080 tcp:80`, which opens a listener on the EMULATOR's
+  # loopback and forwards to the runner's nginx. So the app talks to
+  # http://localhost:8080 -> nginx -> backend/kratos — the same request path
+  # prod uses, and the same one the web journey exercises.
+  #   - 8080 on the device, not 80: adb reverse opens that socket with adbd's
+  #     own privileges, and a privileged port would need root.
+  #   - localhost, not 10.0.2.2: 10.0.2.2 reaches the host too, but through the
+  #     emulator's NAT alias, which no real build ever uses.
+  #
+  # Two app-side prerequisites ship with this in the monorepo:
+  #   - environment_config.dart has an ENV=e2e case pointing at
+  #     http://localhost:8080 (ENV=local targets :3000/:4433 directly, which are
+  #     NOT published, and mean "the emulator itself" anyway).
+  #   - the DEBUG AndroidManifest allows cleartext, since API 28+ blocks plain
+  #     http and the whole harness is http. Release is untouched.
+  #
+  # External providers (OCR, SurePass) are mocked by compose.mock.yml exactly as
+  # in the web journey — the backend calls them server-side, so the emulator
+  # needs no knowledge of them.
+  android_e2e:
+    needs: [find_latest_version, android_suite_plan]
+    if: needs.android_suite_plan.outputs.has_e2e_legs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.android_suite_plan.outputs.e2e_legs) }}
+    name: Android E2E (${{ matrix.name }})
+    env:
+      COMPOSE_FILES: "-f compose.yml -f compose.local.yml -f compose.mock.yml"
+      # Unique per leg even though each leg already runs on its own runner VM --
+      # keeps docker compose ps/logs unambiguous.
+      PROJECT: androide2e-${{ matrix.name }}
+      # compose.local.yml publishes nginx on ${WEB_PORT} and requires it to be set,
+      # so that a developer box cannot silently grab the shared host port. A CI
+      # runner is single-tenant, so 80 is both free and what the app expects.
+      WEB_PORT: 80
+      # compose.local.yml also publishes db's port (default 15432) -- functional-test
+      # runs on the runner now (see below) and connects to Postgres directly.
+      DB_PORT: 15432
+      FLUTTER_ROOT_DIR: flutter
+    steps:
+      - name: Checkout wonderWhy (code + compose live here)
+        uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          ref: ${{ needs.find_latest_version.outputs.latest_version }}
+          fetch-depth: 1
+
+      # The stack is started FIRST, before any Flutter/Gradle/AVD work, and is
+      # deliberately not waited on here. The backend container runs
+      # `bun install && bun run pris && bun run dev` on boot (~2min); starting it
+      # now means that happens while Flutter, melos, patrol_cli and the AVD
+      # snapshot are being set up, instead of on the critical path. By the time
+      # "Wait for backend" runs it is usually already serving.
+      - name: Bring up offline-mock stack
+        run: |
+          # compose.yml bind-mounts ~/.pub-cache into three services. Docker
+          # creates a missing bind-mount source as ROOT, and because this step
+          # now runs before flutter-action (which used to create it first), that
+          # left ~/.pub-cache unwritable by the runner: the next `dart pub get`
+          # died with "Creation failed, path = '/home/runner/.pub-cache/
+          # hosted-hashes' (OS Error: Permission denied)". Create it ourselves so
+          # docker mounts an existing, runner-owned directory.
+          mkdir -p ~/.pub-cache
+          # Pull first, with retries: Docker Hub answers 500 now and then, and a
+          # failed pull inside `up` fails the whole leg.
+          for try in 1 2 3; do
+            docker compose $COMPOSE_FILES -p $PROJECT pull -q --ignore-buildable --include-deps \
+              db ministack mailpit kratos backend mock-server nginx && break
+            [ "$try" -lt 3 ] || exit 1
+            echo "::warning::docker image pull failed (try $try of 3)"; sleep $((try * 20))
+          done
+          # ministack turns healthy only after its init script has created the
+          # queues and the bucket, so --wait is all the set-up it needs.
+          docker compose $COMPOSE_FILES -p $PROJECT up -d --wait db ministack mailpit
+          docker compose $COMPOSE_FILES -p $PROJECT up -d --build \
+            kratos backend mock-server nginx
+
+      # ---- toolchain setup: runs while the backend above is still booting ----
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.2"
+          channel: stable
+          cache: true
+
+      # patrol_cli warns on anything but Java 17/21 for Android, and the app
+      # already compiles at 17.
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      # Holds both the downloaded dependencies and, since the app sets
+      # org.gradle.caching=true, the task-output build cache under
+      # caches/build-cache-1 — so an unchanged assembleDebug replays instead of
+      # recompiling. NOTE: actions/cache skips its save step when the job fails,
+      # so a run that never reaches a green finish leaves the cache cold for the
+      # next one (that is why the first three E2E runs each paid ~4m41s for a
+      # cold `./gradlew :app:dependencies`).
+      - name: Cache Gradle packages
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-androide2e-${{ hashFiles('flutter/apps/wondermove_mobile/android/**/*.gradle*', 'flutter/apps/wondermove_mobile/android/**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-androide2e-
+
+      # wondermove_mobile depends on the in-repo path packages (auth_core,
+      # auth_flutter, api_client) via pubspec_overrides.yaml, so the melos
+      # workspace has to be bootstrapped before it can resolve.
+      - name: Bootstrap melos workspace
+        run: |
+          cd $FLUTTER_ROOT_DIR
+          dart pub get
+          dart run melos bootstrap
+
+      - name: Activate Patrol CLI
+        # Pinned to match the app's patrol package (4.9.0); the CLI validates the
+        # package version against a table it ships, which pairs patrol_cli 4.7.0+
+        # with patrol 4.9.0+. Bump both together.
+        run: dart pub global activate patrol_cli 4.7.0
+
+      # The emulator needs KVM, which is present on ubuntu-latest but not
+      # world-accessible by default.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # Cold-booting the AVD costs ~1m36s every run. Cache the created AVD plus
+      # its saved snapshot so later runs resume from it in a few seconds. The key
+      # pins every property that changes the image, so bumping api-level/target/
+      # arch/profile below rebuilds it rather than restoring a mismatched device.
+      - name: Cache AVD snapshot
+        uses: actions/cache@v5
+        id: avd-cache
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-34-google_apis-x86_64-pixel_5
+
+      # Only on a cache miss: boot once to generate the snapshot, saving nothing
+      # else. Note this deliberately omits -no-snapshot (which would disable
+      # snapshotting entirely) so the emulator writes one out on exit.
+      - name: Create AVD snapshot
+        if: steps.avd-cache.outputs.cache-hit != 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          ram-size: 4096M
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -timezone UTC
+          disable-animations: false
+          script: echo "Generated AVD snapshot for caching."
+
+      # ---- back to the stack, which has been warming this whole time ----
+
+      # functional-test runs on the runner now (pure Dart -- Flutter's bundled
+      # Dart, installed above, is enough), reaching backend/kratos through
+      # nginx's WEB_PORT and `db` through its published DB_PORT, instead of a
+      # docker exec into a functional-test container.
+      - name: Wait for backend
+        working-directory: functional-test
+        env:
+          BACKEND_URL: http://localhost:${{ env.WEB_PORT }}/api
+        run: ./bin/wait-for-backend.sh
+
+      # Same pattern as the web journey's seed step: the Dart VM does not exit
+      # after the seed commits (a lingering client keeps the loop alive), so
+      # stream it, proceed the instant the marker appears, then kill the
+      # leftover. The marker — not the exit code — is the step's verdict.
+      - name: Seed base data (${{ matrix.name }})
+        working-directory: functional-test
+        env:
+          BACKEND_URL: http://localhost:${{ env.WEB_PORT }}/api
+          KRATOS_ADMIN_URL: http://localhost:${{ env.WEB_PORT }}/auth/api/admin
+          KRATOS_PUBLIC_URL: http://localhost:${{ env.WEB_PORT }}/auth/api/public
+          DB_HOST: localhost
+        run: |
+          set +e
+          dart pub get && ${{ matrix.seed_cmd }} > /tmp/seed.log 2>&1 &
+          EXEC_PID=$!
+          for i in $(seq 1 120); do
+            grep -q "${{ matrix.seed_marker }}" /tmp/seed.log && break
+            kill -0 "$EXEC_PID" 2>/dev/null || break
+            sleep 2
+          done
+          cat /tmp/seed.log
+          kill "$EXEC_PID" 2>/dev/null
+          pkill -f 'tool/seed_' 2>/dev/null || true
+          grep -q "${{ matrix.seed_marker }}" /tmp/seed.log
+
+      # compose.mock.yml publishes ministack on a random host port. Driver
+      # Check PUTs its photos from the phone straight to the presigned S3 url
+      # (host `ministack`), so the run reverses the device's localhost:4566 to
+      # that port and the test routes the `ministack` host there
+      # (patrol_test/helpers/local_s3.dart). Unused by the journeys leg.
+      - name: Find ministack's published port
+        run: |
+          S3_HOST_PORT=$(docker compose $COMPOSE_FILES -p $PROJECT port ministack 4566 | head -1 | awk -F: '{print $NF}')
+          test -n "$S3_HOST_PORT" || { echo "ministack has no published port (compose.mock.yml)"; exit 1; }
+          echo "S3_HOST_PORT=$S3_HOST_PORT" >> "$GITHUB_ENV"
+
+      # A leg's targets run in one emulator boot (boot is the expensive part).
+      # clearPackageData=true + the orchestrator wipe the app between them, so
+      # each starts logged out.
+      - name: Run Patrol (${{ matrix.name }}) on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          ram-size: 4096M
+          # Reuse the cached AVD and resume from its snapshot instead of cold
+          # booting; -no-snapshot-save keeps this run from rewriting it (and so
+          # from persisting whatever the tests leave behind).
+          force-avd-creation: false
+          disable-animations: true
+          # -timezone UTC is load-bearing, not hygiene. The operations dashboard
+          # derives its default "yesterday" range from the DEVICE's local date,
+          # while seed_mobile.dart dates the trip from the container's (UTC)
+          # date. If the two disagree on what "yesterday" is, the range misses
+          # the seeded trip by a whole day and the ops test fails on an empty
+          # panel. Runners are UTC today, so this only pins what is already true.
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-save -noaudio -no-boot-anim -timezone UTC
+          working-directory: flutter/apps/wondermove_mobile
+          # KEEP THE PATROL COMMAND ON ONE LINE. This action runs `script:` one
+          # line per `sh -c`, so a backslash line-continuation does NOT continue:
+          # the first line runs alone and every following flag is silently
+          # dropped. That is not cosmetic. `patrol test` with no flags still
+          # discovers both tests (via pubspec's test_directory) and runs them,
+          # so it looks like a real run — but without --dart-define=ENV=e2e the
+          # app falls back to ENV=test and logs in against the REAL
+          # test1.wondermove.in, which fails as "credentials are invalid".
+          #
+          # startApp() also asserts ENV=e2e in-app, so if the defines are ever
+          # lost again the suite fails immediately, naming the URL it was about
+          # to talk to, instead of quietly hitting a live environment.
+          #
+          # --record-video: one mp4 per test via `adb shell screenrecord`, pulled
+          # into patrol_test/videos/. screenrecord stops itself at 3 minutes;
+          # every test runs well under that.
+          script: |
+            adb reverse tcp:8080 tcp:80
+            adb reverse tcp:4566 tcp:$S3_HOST_PORT
+            adb shell 'curl -s -o /dev/null -w "nginx from emulator: %{http_code}\n" http://localhost:8080/api/transporter' || true
+            PATROL_ANALYTICS_ENABLED=false patrol test ${{ matrix.targets }} --dart-define=ENV=e2e --record-video --verbose
+
+      - name: Upload Patrol report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-e2e-report-${{ matrix.name }}
+          path: |
+            flutter/apps/wondermove_mobile/build/app/reports
+            flutter/apps/wondermove_mobile/build/app/outputs/androidTest-results
+          if-no-files-found: ignore
+
+      # A missing video only warns: it is a debugging aid, and this job gates
+      # the production promotions.
+      - name: Upload Patrol video
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-e2e-video-${{ matrix.name }}
+          path: flutter/apps/wondermove_mobile/patrol_test/videos/*.mp4
+          if-no-files-found: warn
+
+      # --since 10m, not --tail: the emulator build+run takes ~10 minutes, so a
+      # fixed tail is all seed-time noise and cuts off exactly the window the
+      # tests ran in. Kratos logging NOTHING here is itself the signal that the
+      # app never reached the local stack.
+      - name: Dump container logs on failure
+        if: failure()
+        run: |
+          docker compose $COMPOSE_FILES -p $PROJECT logs --since 10m \
+            backend mock-server nginx kratos || true
+
+  # Which Android E2E legs run: every leg in .github/legs/android_e2e.json and
+  # every suite leg, or only the ones the "only" input names.
+  # Suites: every functional-test/suites/<suite>.json with "app": "android" in
+  # the commit under test. Suites that share a "leg" run in one emulator boot on
+  # one stack, each seeded in turn. A new suite needs no edit here: file format
+  # and grouping are in .github/actions/e2e_suites/e2e_suites.sh.
+  android_suite_plan:
+    name: Android E2E (plan)
+    needs: [find_latest_version]
+    runs-on: ubuntu-latest
+    outputs:
+      e2e_legs: ${{ steps.e2e.outputs.legs }}
+      has_e2e_legs: ${{ steps.e2e.outputs.has_legs }}
+      legs: ${{ steps.legs.outputs.legs }}
+      has_legs: ${{ steps.legs.outputs.has_legs }}
+    steps:
+      - name: Check out pipelines repo for actions
+        uses: actions/checkout@v5
+
+      - name: Pick the Android E2E legs
+        id: e2e
+        uses: ./.github/actions/pick_legs
+        with:
+          legs_file: .github/legs/android_e2e.json
+          unit: e2e
+          only: ${{ inputs.only }}
+
+      - name: Check out the suite files
+        uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          ref: ${{ needs.find_latest_version.outputs.latest_version }}
+          path: wonderWhy
+          fetch-depth: 1
+          sparse-checkout: functional-test/suites
+
+      - name: Group the android suites into legs
+        id: legs
+        uses: ./.github/actions/e2e_suites
+        with:
+          suites_dir: wonderWhy/functional-test/suites
+          app: android
+          only: ${{ inputs.only }}
+
+  # Never skipped, so the store promotions can need it: with no android suite
+  # the matrix is one "none" leg whose steps all skip. Steps mirror
+  # android_e2e above; see its comments for the why of each.
+  android_suites:
+    needs: [find_latest_version, android_suite_plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.android_suite_plan.outputs.legs) }}
+    name: Android E2E Suite (${{ matrix.leg }})
+    env:
+      COMPOSE_FILES: "-f compose.yml -f compose.local.yml -f compose.mock.yml"
+      PROJECT: androidsuite-${{ matrix.leg }}
+      WEB_PORT: 80
+      DB_PORT: 15432
+      FLUTTER_ROOT_DIR: flutter
+    steps:
+      - name: No android suite
+        if: matrix.leg == 'none'
+        run: echo "No functional-test/suites/*.json with app android in this commit."
+
+      - name: Checkout wonderWhy (code + compose live here)
+        if: matrix.leg != 'none'
+        uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          ref: ${{ needs.find_latest_version.outputs.latest_version }}
+          fetch-depth: 1
+
+      - name: Bring up offline-mock stack
+        if: matrix.leg != 'none'
+        run: |
+          mkdir -p ~/.pub-cache
+          # Pull first, with retries: Docker Hub answers 500 now and then, and a
+          # failed pull inside `up` fails the whole leg.
+          for try in 1 2 3; do
+            docker compose $COMPOSE_FILES -p $PROJECT pull -q --ignore-buildable --include-deps \
+              db ministack mailpit kratos backend mock-server nginx && break
+            [ "$try" -lt 3 ] || exit 1
+            echo "::warning::docker image pull failed (try $try of 3)"; sleep $((try * 20))
+          done
+          # ministack turns healthy only after its init script has created the
+          # queues and the bucket, so --wait is all the set-up it needs.
+          docker compose $COMPOSE_FILES -p $PROJECT up -d --wait db ministack mailpit
+          docker compose $COMPOSE_FILES -p $PROJECT up -d --build \
+            kratos backend mock-server nginx
+
+      - uses: subosito/flutter-action@v2
+        if: matrix.leg != 'none'
+        with:
+          flutter-version: "3.50.2"
+          channel: stable
+          cache: true
+
+      - name: Set up Java 17
+        if: matrix.leg != 'none'
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Cache Gradle packages
+        if: matrix.leg != 'none'
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-androide2e-${{ hashFiles('flutter/apps/wondermove_mobile/android/**/*.gradle*', 'flutter/apps/wondermove_mobile/android/**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-androide2e-
+
+      - name: Bootstrap melos workspace
+        if: matrix.leg != 'none'
+        run: |
+          cd $FLUTTER_ROOT_DIR
+          dart pub get
+          dart run melos bootstrap
+
+      - name: Activate Patrol CLI
+        if: matrix.leg != 'none'
+        run: dart pub global activate patrol_cli 4.7.0
+
+      - name: Enable KVM
+        if: matrix.leg != 'none'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Cache AVD snapshot
+        if: matrix.leg != 'none'
+        uses: actions/cache@v5
+        id: avd-cache
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-34-google_apis-x86_64-pixel_5
+
+      - name: Create AVD snapshot
+        if: matrix.leg != 'none' && steps.avd-cache.outputs.cache-hit != 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          ram-size: 4096M
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -timezone UTC
+          disable-animations: false
+          script: echo "Generated AVD snapshot for caching."
+
+      - name: Wait for backend
+        if: matrix.leg != 'none'
+        working-directory: functional-test
+        env:
+          BACKEND_URL: http://localhost:${{ env.WEB_PORT }}/api
+        run: ./bin/wait-for-backend.sh
+
+      # One run id for the whole leg; see the web suites job.
+      - name: Fix the run id (E2E_RUN)
+        if: matrix.leg != 'none'
+        run: echo "E2E_RUN=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Seed the leg's suites (${{ matrix.suites }})
+        if: matrix.leg != 'none'
+        working-directory: functional-test
+        env:
+          SEEDS: ${{ matrix.seeds }}
+          BACKEND_URL: http://localhost:${{ env.WEB_PORT }}/api
+          KRATOS_ADMIN_URL: http://localhost:${{ env.WEB_PORT }}/auth/api/admin
+          KRATOS_PUBLIC_URL: http://localhost:${{ env.WEB_PORT }}/auth/api/public
+          DB_HOST: localhost
+        run: |
+          set +e
+          dart pub get || exit 1
+          for pair in $SEEDS; do
+            name=${pair%%=*}
+            seed=${pair#*=}
+            log=/tmp/seed-$name.log
+            echo "::group::seed $name ($seed, E2E_RUN=$E2E_RUN)"
+            dart run "$seed" > "$log" 2>&1 &
+            pid=$!
+            for i in $(seq 1 120); do
+              grep -q "seed-$name] done" "$log" && break
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 2
+            done
+            cat "$log"
+            kill "$pid" 2>/dev/null
+            pkill -f "$seed" 2>/dev/null || true
+            echo "::endgroup::"
+            if ! grep -q "seed-$name] done" "$log"; then
+              echo "::error::seed $name never printed [seed-$name] done"
+              exit 1
+            fi
+          done
+
+      - name: Find ministack's published port
+        if: matrix.leg != 'none'
+        run: |
+          S3_HOST_PORT=$(docker compose $COMPOSE_FILES -p $PROJECT port ministack 4566 | head -1 | awk -F: '{print $NF}')
+          test -n "$S3_HOST_PORT" || { echo "ministack has no published port (compose.mock.yml)"; exit 1; }
+          echo "S3_HOST_PORT=$S3_HOST_PORT" >> "$GITHUB_ENV"
+
+      # KEEP THE PATROL COMMAND ON ONE LINE (see android_e2e: the action runs
+      # each script line on its own).
+      - name: Run Patrol (${{ matrix.leg }}) on the emulator
+        if: matrix.leg != 'none'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          ram-size: 4096M
+          force-avd-creation: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-save -noaudio -no-boot-anim -timezone UTC
+          working-directory: flutter/apps/wondermove_mobile
+          script: |
+            adb reverse tcp:8080 tcp:80
+            adb reverse tcp:4566 tcp:$S3_HOST_PORT
+            PATROL_ANALYTICS_ENABLED=false patrol test ${{ matrix.targets }} --dart-define=ENV=e2e --dart-define=E2E_RUN=$E2E_RUN --record-video --verbose
+
+      # A debugging aid, never the verdict (the Patrol step is). Android names
+      # logcat files after the test, and upload-artifact refuses some
+      # characters in a path (':' in a test name failed a whole leg once).
+      - name: Upload Patrol report
+        if: always() && matrix.leg != 'none'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-suite-report-${{ matrix.leg }}
+          path: |
+            flutter/apps/wondermove_mobile/build/app/reports
+            flutter/apps/wondermove_mobile/build/app/outputs/androidTest-results
+          if-no-files-found: ignore
+
+      - name: Upload Patrol video
+        if: always() && matrix.leg != 'none'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-suite-video-${{ matrix.leg }}
+          path: flutter/apps/wondermove_mobile/patrol_test/videos/*.mp4
+          if-no-files-found: warn
+
+      - name: Dump container logs on failure
+        if: failure() && matrix.leg != 'none'
+        run: |
+          docker compose $COMPOSE_FILES -p $PROJECT logs --since 10m \
+            backend mock-server nginx kratos || true
+
+  beta_android:
+    needs: [find_latest_version, lint, unit_test]
+    if: ${{ !inputs.tests_only }}
+    uses: ./.github/workflows/x_deploy_base_mobile_android.yml
+    with:
+      versionToBuild: ${{ needs.find_latest_version.outputs.latest_version }}
+      environment: magnum
+      release_track: beta
+    secrets:
+      REPO_READ_TOKEN: ${{ secrets.REPO_READ_TOKEN }}
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      GCP_JSON_KEY: ${{ secrets.GCP_JSON_KEY }}
+
+  beta_ios:
+    needs: [find_latest_version, lint, unit_test]
+    if: ${{ !inputs.tests_only }}
+    uses: ./.github/workflows/x_deploy_base_mobile_ios.yml
+    with:
+      versionToBuild: ${{ needs.find_latest_version.outputs.latest_version }}
+      environment: magnum
+      release_track: beta
+    secrets:
+      REPO_READ_TOKEN: ${{ secrets.REPO_READ_TOKEN }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+      MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+      MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+
+  promote_android:
+    needs: [find_latest_version, beta_android, android_e2e, android_suites]
+    if: ${{ !inputs.tests_only }}
+    uses: ./.github/workflows/x_deploy_base_mobile_android.yml
+    with:
+      versionToBuild: ${{ needs.find_latest_version.outputs.latest_version }}
+      environment: magnum
+      release_track: promote_beta_to_production
+    secrets:
+      REPO_READ_TOKEN: ${{ secrets.REPO_READ_TOKEN }}
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      GCP_JSON_KEY: ${{ secrets.GCP_JSON_KEY }}
+
+  # android_e2e gates the iOS production promotion too: the journeys exercise the
+  # shared Dart business logic (dashboards, routing, API layer), not the Android
+  # shell, so a failure there means the iOS build is broken in the same way.
+  promote_ios:
+    needs: [find_latest_version, beta_ios, android_e2e, android_suites]
+    if: ${{ !inputs.tests_only }}
+    uses: ./.github/workflows/x_deploy_base_mobile_ios.yml
+    with:
+      versionToBuild: ${{ needs.find_latest_version.outputs.latest_version }}
+      environment: magnum
+      release_track: promote_beta_to_production
+    secrets:
+      REPO_READ_TOKEN: ${{ secrets.REPO_READ_TOKEN }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+      MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+      MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}

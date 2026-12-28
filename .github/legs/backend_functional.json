@@ -1,0 +1,17 @@
+[
+  {
+    "name": "mileage_trip",
+    "targets": "test/api/mileage_recalc_trip_test.dart",
+    "about": "The longest mileage file, so it has a stack of its own."
+  },
+  {
+    "name": "mileage_edit_and_task",
+    "targets": "test/api/mileage_recalc_edit_test.dart test/api/mileage_recalc_task_test.dart",
+    "about": "One stack to start it once. The files run one after the other, and each clears the tenant's fuel and mileage rows and makes its own trucks."
+  },
+  {
+    "name": "boundary_and_others",
+    "targets": "test/api/mileage_recalc_boundary_test.dart test/api/tenant_api_test.dart test/api/vehicle_attendance_test.dart test/api/tyre_lifecycle_test.dart test/api/own_vehicle_trip_test.dart",
+    "about": "Short files on one stack to start it once; each clears what it needs first or uses its own names. own_vehicle_trip stays last: it leaves the ledger switched on for the tenant."
+  }
+]

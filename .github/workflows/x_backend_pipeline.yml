@@ -1,0 +1,455 @@
+name: "X_Backend_Pipeline"
+run-name: Backend_Pipeline_-_${{ inputs.branch || 'main' }}
+
+# Called by 0_deploy.yml (tests + QA deploy; the Deploy run does the web E2E and
+# the prod deploys) and by 1_branch_check.yml (tests only, tests_only: true).
+on:
+  workflow_call:
+    inputs:
+      branch:
+        description: 'wonderWhy commit or branch to test'
+        required: true
+        type: string
+      tests_only:
+        description: 'Skip every deploy job'
+        type: boolean
+        default: false
+      # 1_Branch_Check's plan: lint, unit, integration, functional:<leg> (legs in
+      # .github/legs/backend_functional.json), functional:* = every leg.
+      only:
+        description: 'Space-separated jobs and legs to run; empty = all'
+        type: string
+        default: ''
+
+jobs:
+  find_latest_version:
+    runs-on: ubuntu-latest
+    outputs:
+      latest_version: ${{ steps.get_version.outputs.latest_version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          ref: ${{ inputs.branch }}
+          fetch-depth: 1
+          sparse-checkout: '.gitignore'
+          sparse-checkout-cone-mode: false
+      - id: get_version
+        run: |
+          latest_version=$(git log -1 --format=%H)
+          echo "latest_version=$latest_version" >> $GITHUB_OUTPUT
+          echo "Resolved ${{ inputs.branch }} to $latest_version"
+
+  lint:
+    needs: find_latest_version
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' lint ') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          path: wonderWhy
+          fetch-depth: 1
+          ref: ${{ needs.find_latest_version.outputs.latest_version }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '26.8.1'
+      # Node stays the runtime (vite, vitest, tsc all run on it); bun only
+      # installs. The lockfile is wonderWhy/backend/bun.lock.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('wonderWhy/backend/bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+      - working-directory: wonderWhy/backend
+        run: |
+          bun install --frozen-lockfile
+          bun run format
+          bun run lint
+          bun run build
+          bun run checkVersion
+      # Separate step, not folded into `bun run lint`: that lint sits exactly on its
+      # --max-warnings budget, so a new rule there would fail the budget instead of
+      # reporting N+1s. This carries its own budget, which grandfathers the N+1s already
+      # in the tree and fails only on a new one. Runs after build so a red build reports
+      # first; ~30s.
+      - name: N+1 lint
+        working-directory: wonderWhy/backend
+        run: bun run lint:n-plus-one
+      # Same shape as the N+1 step, and separate for the same reason: its own --max-warnings
+      # budget grandfathers the endpoints that already take an id list in the URL and fails only
+      # when a new one is added.
+      - name: ID-list-in-URL lint
+        working-directory: wonderWhy/backend
+        run: bun run lint:id-list-query
+      # Same shape again: its own --max-warnings budget grandfathers the raw queries already in the
+      # tree that lack a tenantId predicate and fails only when a new un-tenanted raw query is added.
+      # Raw SQL bypasses the tenant-filter Prisma extension, which is how the tyre report leaked
+      # across tenants.
+      - name: Tenant-scope (raw query) lint
+        working-directory: wonderWhy/backend
+        run: bun run lint:tenant-scope
+      # Zero budget: a $transaction([...]) batch whose length depends on data (rows.map(...), a spread,
+      # an array pushed to in a loop) gets a new ~6 MB cached query plan on every run in Prisma 7.10.
+      # That leaked the prod backend heap to its cap; use an interactive transaction instead.
+      - name: Data-sized $transaction batch lint
+        working-directory: wonderWhy/backend
+        run: bun run lint:transaction-batch
+      # Same ratchet shape: its own --max-warnings budget grandfathers the raw 19800 offsets,
+      # unzoned dayjs calendar math and hand-rolled time zone conversions already in the tree, and
+      # fails only when a new one is added outside the istTime helpers. Every dev machine and phone
+      # is in IST, so a wrong offset looks right locally; this is the check that does not depend on
+      # the zone. See docs/epoch/convention.md.
+      - name: Epoch / time zone lint
+        working-directory: wonderWhy/backend
+        run: bun run lint:epoch
+      # Dates are stored as Int epoch seconds. The DateTime columns that already exist are named in
+      # backend/prisma/epoch-column-debt.txt (createdAt / updatedAt are exempt for now); a new
+      # DateTime column fails here by name. The list may only shrink.
+      - name: Epoch-only date columns (Prisma schema)
+        working-directory: wonderWhy/backend
+        run: bun run lint:epoch-columns
+      # An analytics view that copies a rule from app code names the file and its hash in a
+      # "-- copies:" line (backend/prisma/views). A change to that file fails here until the view
+      # is checked and the line refreshed with `bun run lint:views --write`. A branch made before
+      # the script existed skips the step instead of failing.
+      - name: Analytics view copies
+        working-directory: wonderWhy/backend
+        run: |
+          if grep -q '"lint:views"' package.json; then bun run lint:views
+          else echo "No lint:views script on this branch, skipped"; fi
+
+  unit_test:
+    needs: find_latest_version
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' unit ') }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # subContracts (split 5 ways for runtime, coverage scoped per folder)
+          - name: subContracts-controller
+            cmd: 'bun run test --coverage.include="src/subContracts/controller/**" src/subContracts/controller'
+          # models is split by first letter, so a new folder always has a job. A path
+          # filter is the start of a name, upper or lower case.
+          # testFactory only builds test data for both halves, so it has no coverage floor.
+          - name: subContracts-models-a-n
+            cmd: 'bun run test --coverage.include="src/subContracts/models/[a-nA-N]*.ts" --coverage.include="src/subContracts/models/[a-nA-N]*/**" src/subContracts/models/a src/subContracts/models/b src/subContracts/models/c src/subContracts/models/d src/subContracts/models/e src/subContracts/models/f src/subContracts/models/g src/subContracts/models/h src/subContracts/models/i src/subContracts/models/j src/subContracts/models/k src/subContracts/models/l src/subContracts/models/m src/subContracts/models/n'
+          - name: subContracts-models-o-z
+            cmd: 'bun run test --coverage.include="src/subContracts/models/[o-zO-Z]*.ts" --coverage.include="src/subContracts/models/[o-zO-Z]*/**" --coverage.exclude="src/subContracts/models/testFactory/**" src/subContracts/models/o src/subContracts/models/p src/subContracts/models/q src/subContracts/models/r src/subContracts/models/s src/subContracts/models/t src/subContracts/models/u src/subContracts/models/v src/subContracts/models/w src/subContracts/models/x src/subContracts/models/y src/subContracts/models/z'
+          - name: subContracts-domain
+            cmd: 'bun run test --coverage.include="src/subContracts/domain/**" src/subContracts/domain'
+          - name: subContracts-rest
+            cmd: 'bun run test --coverage.include="src/subContracts/axiosServices/**" --coverage.include="src/subContracts/sqsListners/**" src/subContracts/axiosServices src/subContracts/sqsListners'
+          # accounts (split 2 ways)
+          - name: accounts-controller
+            cmd: 'bun run test --coverage.include="src/accounts/controller/**" src/accounts/controller'
+          - name: accounts-rest
+            cmd: 'bun run test --coverage.include="src/accounts/models/**" --coverage.include="src/accounts/domain/**" --coverage.include="src/accounts/axiosServices/**" --coverage.include="src/accounts/axiosService/**" src/accounts/models src/accounts/domain src/accounts/axiosServices src/accounts/axiosService'
+          # other modules (unchanged)
+          - name: bankStatements
+            cmd: 'bun run test --coverage.include="src/bankStatements/**" src/bankStatements'
+          - name: commonFunctions
+            cmd: 'bun run test --coverage.include="src/commonFunctions/**" src/commonFunctions'
+          - name: dataProvider
+            cmd: 'bun run test --coverage.include="src/dataProvider/**" src/dataProvider'
+          - name: driverSalary
+            cmd: 'bun run test --coverage.include="src/driverSalary/**" src/driverSalary'
+          - name: eInvoice
+            cmd: 'bun run test --coverage.include="src/eInvoice/**" src/eInvoice'
+          - name: gstService
+            cmd: 'bun run test --coverage.include="src/gstService/**" src/gstService'
+          - name: icici
+            cmd: 'bun run test --coverage.include="src/icici/**" src/icici'
+          - name: kratos
+            cmd: 'bun run test --coverage.include="src/kratos/**" src/kratos'
+          - name: logger
+            cmd: 'bun run test --coverage.include="src/logger/**" src/logger'
+          - name: make
+            cmd: 'bun run test --coverage.include="src/make/**" src/make'
+          - name: middleware
+            cmd: 'bun run test --coverage.include="src/middleware/**" src/middleware'
+          - name: ocr
+            cmd: 'bun run test --coverage.include="src/ocr/**" src/ocr'
+          - name: tenants
+            cmd: 'bun run test --coverage.include="src/tenants/**" src/tenants'
+          - name: tyre
+            cmd: 'bun run test --coverage.include="src/tyre/**" src/tyre'
+          - name: vehicleService
+            cmd: 'bun run test --coverage.include="src/vehicleService/**" src/vehicleService'
+          - name: whatsapp
+            cmd: 'bun run test --coverage.include="src/whatsapp/**" src/whatsapp'
+          - name: root
+            cmd: 'bun run test --coverage.include="src/*.ts" --project=root'
+    name: Unit Tests (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          path: wonderWhy
+          fetch-depth: 1
+          ref: ${{ needs.find_latest_version.outputs.latest_version }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '26.8.1'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('wonderWhy/backend/bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+      - working-directory: wonderWhy/backend
+        run: bun install --frozen-lockfile
+      - working-directory: wonderWhy/backend
+        run: ${{ matrix.cmd }}
+
+  # Every backend test file that no unit_test leg above names, so a new folder is
+  # tested without anyone editing a list. The action reads the cmd lines of
+  # unit_test, also runs the node:test files, and fails on a file no job runs.
+  # The land script (wonderWhy) looks for the text "Unit Tests (everything else"
+  # in job names: keep it when renaming.
+  # Add a shard when these get slow.
+  unit_test_rest:
+    needs: find_latest_version
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' unit ') }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    name: Unit Tests (everything else ${{ matrix.shard }}/${{ strategy.job-total }})
+    # Some ledger tests create an AWS client on import, which needs a region.
+    # Dev machines get it from .env.test. No credentials: nothing can reach AWS.
+    env:
+      REGION: ap-south-1
+    steps:
+      # First: a checkout without "path" cleans the folder.
+      - name: Check out pipelines repo for actions
+        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          path: wonderWhy
+          fetch-depth: 1
+          ref: ${{ needs.find_latest_version.outputs.latest_version }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '26.8.1'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('wonderWhy/backend/bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+      - working-directory: wonderWhy/backend
+        run: bun install --frozen-lockfile
+      - uses: ./.github/actions/backend_rest_tests
+        with:
+          backend_path: wonderWhy/backend
+          shard: ${{ matrix.shard }}
+          shards: ${{ strategy.job-total }}
+
+  # Real routes, controllers, models and a real Postgres; only other systems are mocked.
+  # Every test deletes all rows, so this job owns a throwaway database. The image matches
+  # the db service in wonderWhy/compose.yml. INTEGRATION_TESTS turns the vitest
+  # `integration` project on: without it the project does not exist, because the unit
+  # test jobs above (and the commit hook) have no Postgres.
+  integration_test:
+    needs: find_latest_version
+    if: ${{ !inputs.only || contains(format(' {0} ', inputs.only), ' integration ') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    name: Integration Tests
+    services:
+      postgres:
+        image: postgres:18.6-alpine3.24
+        env:
+          POSTGRES_PASSWORD: chumma
+          POSTGRES_DB: wonderwhytest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:chumma@localhost:5432/wonderwhytest
+      INTEGRATION_TESTS: 'true'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          path: wonderWhy
+          fetch-depth: 1
+          ref: ${{ needs.find_latest_version.outputs.latest_version }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '26.8.1'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('wonderWhy/backend/bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+      - working-directory: wonderWhy/backend
+        run: bun install --frozen-lockfile
+      # globalSetup runs `prisma migrate deploy` on the empty database before the first test
+      - working-directory: wonderWhy/backend
+        run: bun run trun --project integration
+
+  # Which functional legs run: every leg in .github/legs/backend_functional.json,
+  # or only the ones the "only" input names.
+  functional_plan:
+    name: Functional Tests (plan)
+    runs-on: ubuntu-latest
+    outputs:
+      legs: ${{ steps.legs.outputs.legs }}
+      has_legs: ${{ steps.legs.outputs.has_legs }}
+    steps:
+      - name: Check out pipelines repo for actions
+        uses: actions/checkout@v5
+
+      - name: Pick the legs
+        id: legs
+        uses: ./.github/actions/pick_legs
+        with:
+          legs_file: .github/legs/backend_functional.json
+          unit: functional
+          only: ${{ inputs.only }}
+
+  functional_test:
+    needs: [find_latest_version, functional_plan]
+    if: needs.functional_plan.outputs.has_legs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # One leg per entry in .github/legs/backend_functional.json that
+        # functional_plan picked. Each leg has its own runner, compose stack and
+        # DB; its files share them and run one after another, in the order listed.
+        include: ${{ fromJSON(needs.functional_plan.outputs.legs) }}
+    name: Functional Tests (${{ matrix.name }})
+    env:
+      PROJECT: ci-${{ matrix.name }}
+      # Each matrix leg runs on its own runner VM, so fixed ports are safe (no
+      # per-session allocation needed, unlike the local functional-test/Makefile).
+      WEB_PORT: 80
+      DB_PORT: 15432
+    steps:
+      - name: Checkout wonderWhy
+        uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          path: wonderWhy
+          ref: ${{ needs.find_latest_version.outputs.latest_version }}
+          fetch-depth: 1
+
+      # functional-test is pure Dart (see functional-test/pubspec.yaml) -- no
+      # Flutter needed for this API-only job. It now runs on the runner instead
+      # of inside the functional-test container.
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: "3.13.3"
+
+      - name: Bring up ministack (creates the SQS queues and S3 bucket)
+        working-directory: wonderWhy
+        run: |
+          # Pull first, with retries: Docker Hub answers 500 now and then, and a
+          # failed pull inside `up` fails the whole leg.
+          for try in 1 2 3; do
+            docker compose -f compose.yml -f compose.local.yml -p $PROJECT pull -q --ignore-buildable --include-deps \
+              ministack backend kratos nginx && break
+            [ "$try" -lt 3 ] || exit 1
+            echo "::warning::docker image pull failed (try $try of 3)"; sleep $((try * 20))
+          done
+          # ministack turns healthy only after its init script has created the
+          # queues and the bucket, so --wait is all the set-up it needs.
+          docker compose -f compose.yml -f compose.local.yml -p $PROJECT up -d --wait ministack
+
+      - name: Bring up backend, kratos, nginx
+        working-directory: wonderWhy
+        run: docker compose -f compose.yml -f compose.local.yml -p $PROJECT up -d backend kratos nginx
+
+      - name: Wait for backend
+        working-directory: wonderWhy/functional-test
+        env:
+          BACKEND_URL: http://localhost:${{ env.WEB_PORT }}/api
+        run: ./bin/wait-for-backend.sh
+
+      - name: Run API tests
+        working-directory: wonderWhy/functional-test
+        env:
+          BACKEND_URL: http://localhost:${{ env.WEB_PORT }}/api
+          KRATOS_ADMIN_URL: http://localhost:${{ env.WEB_PORT }}/auth/api/admin
+          KRATOS_PUBLIC_URL: http://localhost:${{ env.WEB_PORT }}/auth/api/public
+          DB_HOST: localhost
+        run: dart pub get && dart test --concurrency=1 --file-reporter=json:testReports/results.json ${{ matrix.targets }}
+
+      # continue-on-error: a bug in the report generator must never fail the job —
+      # the real test result already stands from the "Run API tests" step above.
+      - name: Generate functional test HTML report
+        if: always()
+        continue-on-error: true
+        working-directory: wonderWhy/functional-test
+        run: python3 scripts/gen_test_report.py
+
+      - name: Upload functional test report
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: functional-test-report-${{ matrix.name }}
+          path: wonderWhy/functional-test/testReports/report.html
+          if-no-files-found: warn
+
+      - name: Diagnostics on failure
+        if: failure()
+        working-directory: wonderWhy
+        run: |
+          echo "::group::docker compose ps -a"
+          docker compose -p $PROJECT ps -a
+          echo "::endgroup::"
+
+          for svc in backend kratos db ministack nginx; do
+            echo "::group::docker inspect $svc (state)"
+            docker compose -p $PROJECT ps -a --format '{{.Service}}\t{{.State}}\t{{.Status}}' | grep -E "^$svc[[:space:]]" || true
+            cid=$(docker compose -p $PROJECT ps -aq "$svc" 2>/dev/null | head -1)
+            if [ -n "$cid" ]; then
+              docker inspect --format 'ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}} Started={{.State.StartedAt}} Finished={{.State.FinishedAt}}' "$cid"
+            fi
+            echo "::endgroup::"
+            echo "::group::logs: $svc (last 200)"
+            docker compose -p $PROJECT logs --tail=200 --no-color "$svc" 2>&1 || true
+            echo "::endgroup::"
+          done
+
+  # Tests are done at this point. The web E2E and the prod deploy are not here:
+  # 0_deploy.yml runs them once for the commit.
+  deploy_qa:
+    needs: [find_latest_version, lint, unit_test, unit_test_rest, integration_test, functional_test]
+    if: ${{ !inputs.tests_only }}
+    uses: ./.github/workflows/x_deploy_base_backend.yml
+    with:
+      versionToBuild: ${{ needs.find_latest_version.outputs.latest_version }}
+      environment: qa
+    secrets: inherit

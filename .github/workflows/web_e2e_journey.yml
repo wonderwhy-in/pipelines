@@ -1,0 +1,488 @@
+# The web E2E: every journey leg in .github/legs/web_journeys.json and every
+# web suite leg (wonderWhy's functional-test/suites/*.json with "app": "web",
+# grouped into legs by .github/actions/e2e_suites, found at run time, so a new
+# suite needs no edit here). Each leg drives the real app through the UI with
+# Patrol against a docker-compose stack of the wonderWhy commit under test.
+# Legs that need OCR, HDFC, S3 or mail get the compose.mock.yml overlay: one
+# mock-server container fakes the providers (functional-test/mock_server).
+#
+# Runners, not one runner per leg: the plan packs the legs into about 11 runners
+# (.github/actions/e2e_pack; the minutes per leg are in
+# .github/e2e/web_e2e_units.json). A runner brings up one stack and runs its
+# legs one after another (.github/e2e/run_units.sh): per leg its seeds, its
+# gate, one Patrol run and its after_cmd.
+# - Each seed first deletes what its own leg made before, so legs share the
+#   database without a wipe and without test changes.
+# - A runner never mixes legs with and without the mock overlay.
+# - operations and vehicle_attendance delete and count data across the whole
+#   platform_management tenant, and suite.maintenance_tyres expects the
+#   Maintenance Dashboard's tenant-wide tiles at 0 (vehicle_attendance leaves
+#   an Own truck in a workshop), so each goes first in its runner and sees a
+#   fresh tenant, as on a stack of its own.
+# - suite.books has a runner of its own ("alone"): it makes a direct invoice,
+#   and the backend then refuses the GST payable of a company invoice with the
+#   same id, as both kinds share one unique key (gstPayables.companyInvoiceId).
+#   That broke suite.reject_delete. Sales bills have replaced direct invoices:
+#   take "alone" out when the old direct invoice code goes.
+# - On a mock stack the backend restarts between legs: it keeps some OCR data
+#   in memory for up to an hour.
+# - driver_onboarding switches a tenant setting off again after its tests (its
+#   after_cmd); while it is on, the backend refuses the other seeds' drivers.
+#
+# A leg that passes is recorded in this repo's Actions cache for its wonderWhy
+# commit (.github/e2e/passed_units.sh). The plan leaves recorded legs out, and a
+# re-run of a red runner runs only its red legs. So a commit's leg passes once,
+# whichever run passed it: a Deploy, a Branch_Check or a re-run.
+#
+# Recording (input record, only by hand): also records which backend and app
+# source files each leg uses, into the artifacts e2e-usage-<runner>-<attempt>,
+# and runs the legs that passed before too. It builds in debug and records no
+# leg as passed. This repo is public, so those artifacts are encrypted (open
+# them with .github/e2e/usage/open.sh) and the reports artifact leaves out the
+# Playwright report, whose steps name the app's files. See
+# .github/e2e/run_units.sh.
+#
+# Called by 0_deploy.yml (with deploy_apps) and 1_branch_check.yml (with only:
+# the legs a branch's changes use), and runnable by hand. In a Deploy run, a
+# newer Deploy run of the same apps replaces this one: its plan stops, and its
+# running runners stop within a minute (.github/e2e/replaced.sh).
+#
+# The driver-advance leg runs a hard GATE before its Patrol run:
+# `dart test test/mock/` -- the HDFC payout through the real backend adapter ->
+# mock -> CBX reference (mTLS + JOSE), the proven offline-integration proof.
+#
+# This workflow lives in the pipelines repo but all the code and compose files
+# live in the wonderWhy monorepo, so it checks THAT out.
+#
+# Every leg runs on IST, like the app's users (it is used only in India): the
+# workflow's TZ covers the seeds and Patrol on the runner, and --web-timezone
+# pins the browser. The docker stack keeps its own UTC.
+
+name: Web E2E Journey (offline mock)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "wonderWhy branch or SHA to test"
+        required: false
+        type: string
+        default: main
+      only:
+        description: 'Legs to run, e.g. "journey:lease suite:toll_gst"; journey:* or suite:* for all of a kind; empty = every leg'
+        required: false
+        type: string
+        default: ''
+      patrol_mode:
+        description: 'Flutter build mode of the app under test: debug or profile; empty = repo variable E2E_PATROL_MODE, else debug'
+        required: false
+        type: string
+        default: ''
+      record:
+        description: 'Also record which backend and app files each leg uses (artifacts e2e-usage-*); legs that passed before run too'
+        required: false
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      ref:
+        description: "wonderWhy branch or SHA to test"
+        required: true
+        type: string
+      only:
+        description: 'Legs to run, e.g. "journey:lease suite:toll_gst"; empty = every leg'
+        required: false
+        type: string
+        default: ''
+      patrol_mode:
+        description: 'Flutter build mode of the app under test: debug or profile; empty = repo variable E2E_PATROL_MODE, else debug'
+        required: false
+        type: string
+        default: ''
+      deploy_apps:
+        description: 'Set by 0_deploy.yml: the apps its run ships ("backend web", "backend" or "web"). A newer Deploy run of the same apps stops this E2E. Empty = not a Deploy run.'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      REPO_READ_TOKEN:
+        required: true
+      # Not used here. The land account's copy of this repo does not have it.
+      GHRC_SECRET_KEY:
+        required: false
+
+# IST on the runner, so a seed's "today" is the browser's "today".
+env:
+  TZ: Asia/Kolkata
+
+jobs:
+  # Which legs run, and in which runners: every journey and every web suite leg,
+  # or only the ones the "only" input names, minus the legs already passed on
+  # this commit.
+  plan:
+    name: Web E2E (plan)
+    runs-on: ubuntu-latest
+    # actions: read lists the pass records (Actions cache) and the Deploy runs.
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      bins: ${{ steps.pack.outputs.bins }}
+      has_bins: ${{ steps.pack.outputs.has_bins }}
+      sha: ${{ steps.cfg.outputs.sha }}
+      cfg: ${{ steps.cfg.outputs.cfg }}
+      mode: ${{ steps.cfg.outputs.mode }}
+    steps:
+      - name: Check out pipelines repo for actions
+        uses: actions/checkout@v5
+
+      - name: Pick the journeys
+        id: journeys
+        uses: ./.github/actions/pick_legs
+        with:
+          legs_file: .github/legs/web_journeys.json
+          unit: journey
+          only: ${{ inputs.only }}
+
+      - name: Check out the suite files
+        uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          ref: ${{ inputs.ref || 'main' }}
+          path: wonderWhy
+          fetch-depth: 1
+          sparse-checkout: functional-test/suites
+
+      - name: Group the web suites into legs
+        id: legs
+        uses: ./.github/actions/e2e_suites
+        with:
+          suites_dir: wonderWhy/functional-test/suites
+          app: web
+          only: ${{ inputs.only }}
+
+      # The pass records are keyed by the commit and by cfg: a hash of what
+      # decides how a leg runs (this workflow, the journey legs file, the
+      # runner scripts) and the Patrol build mode. Change one and every leg
+      # runs again.
+      - name: Fix the commit and the config hash
+        id: cfg
+        env:
+          MODE: ${{ inputs.patrol_mode || vars.E2E_PATROL_MODE || 'debug' }}
+          FILES: ${{ hashFiles('.github/workflows/web_e2e_journey.yml', '.github/legs/web_journeys.json', '.github/e2e/run_units.sh', '.github/e2e/passed_units.sh', '.github/e2e/replaced.sh', '.github/e2e/hold/npx') }}
+        run: |
+          sha=$(git -C wonderWhy rev-parse HEAD)
+          cfg=$(printf '%s %s' "$FILES" "$MODE" | sha256sum | cut -c1-16)
+          {
+            echo "sha=$sha"
+            echo "cfg=$cfg"
+            echo "mode=$MODE"
+          } >>"$GITHUB_OUTPUT"
+          echo "commit $sha, config $cfg, build mode $MODE"
+
+      - name: Stop if a newer Deploy run replaced this one
+        if: inputs.deploy_apps != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          APPS: ${{ inputs.deploy_apps }}
+        run: |
+          by=$(bash .github/e2e/replaced.sh "$RUN_ID" "$APPS")
+          if [ -n "$by" ]; then
+            echo "::error::A newer Deploy run replaced this one, so its E2E does not start: $by. To ship this commit anyway, dispatch Deploy again with its SHA."
+            exit 1
+          fi
+
+      - name: Find the legs that already passed on this commit
+        id: passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.cfg.outputs.sha }}
+          CFG: ${{ steps.cfg.outputs.cfg }}
+        run: |
+          passed=$(bash .github/e2e/passed_units.sh "$SHA" "$CFG")
+          echo "passed=$passed" >>"$GITHUB_OUTPUT"
+          echo "Already passed on this commit: ${passed:-none}"
+
+      # cap: minutes of legs per runner. With ~3 minutes of stack setup, a
+      # runner ends in about 20 minutes, about as long as the longest leg
+      # (driver_advance, 17 minutes) on a runner of its own.
+      - name: Pack the legs into runners
+        id: pack
+        uses: ./.github/actions/e2e_pack
+        with:
+          journeys: ${{ steps.journeys.outputs.legs }}
+          suites: ${{ steps.legs.outputs.legs }}
+          units_file: .github/e2e/web_e2e_units.json
+          passed: ${{ inputs.record != true && steps.passed.outputs.passed || '' }}
+          box_legs: ${{ vars.E2E_BOX_LEGS || '[]' }}
+          cap: '17.5'
+
+      - name: Show the plan
+        env:
+          BINS: ${{ steps.pack.outputs.bins }}
+          PASSED: ${{ inputs.record != true && steps.passed.outputs.passed || '' }}
+        run: |
+          {
+            echo "### Web E2E plan"
+            echo
+            echo "Already passed on this commit, not run again: ${PASSED:-none}"
+            echo
+            echo "| runner | stack | minutes | legs, in order |"
+            echo "|---|---|---|---|"
+            echo "$BINS" | jq -r '.[] | select(.bin != "none")
+              | "| \(.bin) | \(if .mock then "mock" else "no mock" end)\(if .box then ", box" else "" end) | \(.minutes) | \(.names) |"'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  runner:
+    needs: plan
+    if: needs.plan.outputs.has_bins == 'true'
+    # Pinned to 24.04: ubuntu-latest moved to 26.04, and playwright 1.56.0
+    # (bundled by patrol 4.9.0) refuses to install chromium there ("does not
+    # support chromium on ubuntu26.04-x64", run 40855901008). Playwright 1.61+
+    # supports 26.04, but no patrol release bundles it yet (4.10.0 is still on
+    # 1.56.0). Revisit when leancodepl/patrol#3319 (playwright 1.64.1) ships.
+    # A runner whose legs are named in the repo variable E2E_BOX_LEGS (a JSON
+    # list, e.g. ["operations"]) runs on our own box, the self-hosted runners
+    # labelled ww-e2e (self-hosted-runner/); the packer keeps those legs in
+    # runners of their own. The box never falls back to GitHub: if it is down,
+    # set the variable to [].
+    runs-on: ${{ matrix.box && 'ww-e2e' || 'ubuntu-24.04' }}
+    # About 20 minutes normally. Each leg's Patrol run has its own limit
+    # (run_units.sh), so one hung leg ends as red and the rest still run.
+    # A recording takes longer: each test also writes its coverage.
+    timeout-minutes: ${{ inputs.record && 180 || 90 }}
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # One runner per bin from the plan: bin, mock, box, minutes, names (the
+        # legs in run order) and units (each leg's seeds, targets and settings).
+        include: ${{ fromJSON(needs.plan.outputs.bins) }}
+    name: Web E2E (${{ matrix.names }})
+    env:
+      COMPOSE_FILES: >-
+        ${{ matrix.mock && '-f compose.yml -f compose.local.yml -f compose.mock.yml'
+                        || '-f compose.yml -f compose.local.yml' }}${{ inputs.record && ' -f pipelines/.github/e2e/usage/compose.usage.yml' || '' }}
+      PROJECT: e2e-${{ matrix.bin }}
+      # compose.local.yml publishes nginx on ${WEB_PORT} and requires it to be set,
+      # so that a developer box cannot silently grab the shared host port. A CI
+      # runner is single-tenant, so 80 is both free and what the app expects: the
+      # Patrol app under --dart-define=E2E=true strips its own port to find nginx.
+      WEB_PORT: 80
+      # compose.local.yml also publishes db's port (default 15432): the seeds run
+      # on the runner and connect to Postgres directly.
+      DB_PORT: 15432
+    steps:
+      - name: Checkout wonderWhy (code + compose live here)
+        uses: actions/checkout@v5
+        with:
+          repository: WonderWhyDev/wonderWhy
+          token: ${{ secrets.REPO_READ_TOKEN }}
+          ref: ${{ needs.plan.outputs.sha }}
+          fetch-depth: 1
+
+      - name: Check out the runner scripts
+        uses: actions/checkout@v5
+        with:
+          path: pipelines
+          sparse-checkout: .github/e2e
+
+      # Before the stack: compose.usage.yml needs both folders, and the results
+      # folder must be ours, not one docker creates as root.
+      - name: Set up the recording
+        if: inputs.record
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/e2e-out/.usage"
+          {
+            echo "E2E_RECORD=true"
+            echo "E2E_USAGE_BIN=$GITHUB_WORKSPACE/pipelines/.github/e2e/usage"
+            echo "E2E_USAGE_DIR=$GITHUB_WORKSPACE/e2e-out/.usage"
+          } >>"$GITHUB_ENV"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.2"
+          channel: stable
+          cache: true
+      # Flutter bundles Dart, which is all functional-test (pure Dart, no
+      # Flutter dependency) needs: the seeds run on the runner.
+
+      # Stays on 22 while the rest of CI runs 26.8.1. This runner's node is used
+      # for exactly one thing - `npx playwright install` below - and playwright
+      # 1.56.0 hangs forever unpacking chromium-linux.zip under node 26 (download
+      # reaches 100%, the extract never completes, the job burns its full timeout).
+      # The containers this workflow drives run their own node 26; the runner's
+      # version has no bearing on them. Revisit when patrol ships a playwright
+      # that supports node 26.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Activate Patrol CLI
+        # Pin to the CLI that matches the app's patrol package (4.9.0). The CLI
+        # validates the package against a compatibility table it ships: 4.7.0+
+        # pairs with patrol 4.9.0+, while the older 4.4.0 pin rejects it.
+        run: dart pub global activate patrol_cli 4.7.0
+
+      - name: Bring up the stack (mock overlay ${{ matrix.mock }})
+        env:
+          MOCK: ${{ matrix.mock }}
+        run: |
+          EXTRA=""
+          PULL="db ministack kratos backend nginx"
+          if [ "$MOCK" = "true" ]; then EXTRA="mailpit"; PULL="$PULL mailpit mock-server"; fi
+          # Pull first, with retries: Docker Hub answers 500 now and then, and a
+          # failed pull inside `up` fails the whole runner.
+          for try in 1 2 3; do
+            docker compose $COMPOSE_FILES -p $PROJECT pull -q --ignore-buildable --include-deps $PULL && break
+            [ "$try" -lt 3 ] || exit 1
+            echo "::warning::docker image pull failed (try $try of 3)"; sleep $((try * 20))
+          done
+          # ministack turns healthy only after its init script has created the
+          # queues and the bucket, so --wait is all the set-up it needs.
+          docker compose $COMPOSE_FILES -p $PROJECT up -d --wait db ministack $EXTRA
+          if [ "$MOCK" = "true" ]; then
+            docker compose $COMPOSE_FILES -p $PROJECT up -d --build \
+              kratos backend mock-server nginx
+          else
+            docker compose $COMPOSE_FILES -p $PROJECT up -d --build \
+              kratos backend nginx
+          fi
+
+      # The seeds reach backend and kratos through nginx's WEB_PORT and db
+      # through its published DB_PORT.
+      - name: Wait for backend
+        working-directory: functional-test
+        env:
+          BACKEND_URL: http://localhost:${{ env.WEB_PORT }}/api
+        run: ./bin/wait-for-backend.sh
+
+      - name: Get the seed packages
+        working-directory: functional-test
+        run: dart pub get
+
+      # Pin to the Playwright version patrol's web_runner bundles (patrol 4.9.0 ->
+      # playwright 1.56.0). Installing the matching browser here makes patrol's
+      # own `npx playwright install` a cached no-op instead of failing.
+      # No --with-deps: the runner image already has all 21 libraries chromium
+      # needs. The flag only added CJK/Thai/X11 font packages, which Flutter web
+      # never uses (it draws text with its own fonts), and their apt download
+      # once crawled past the 10-minute cap (run 40279657924, trading leg).
+      # timeout: this install is ~30s of download plus a few seconds of unpack.
+      - name: Install Playwright Chromium (match patrol web_runner)
+        timeout-minutes: 10
+        run: npx --yes playwright@1.56.0 install chromium
+
+      # The legs, one after another; see .github/e2e/run_units.sh. It fixes each
+      # leg's run ids (ND_RUN ... E2E_RUN: the time the leg starts) for its seeds
+      # and its Patrol test, which name their rows after them. Patrol compiles
+      # each app once for all its legs here; the repo variable E2E_COMPILE_ONCE
+      # = false gives every leg its own Patrol run and compile again. Build mode:
+      # input patrol_mode, else the repo variable E2E_PATROL_MODE, else debug.
+      # profile builds once with dart2js and leaves no compiler in memory (the
+      # no_driver leg's test phase went from 8.05 GB to 3.57 GB, 21 Nov 2026);
+      # text entry needs typeInto (patrol_test/helpers/text_entry.dart) there,
+      # because tester.enterText types only in debug.
+      - name: Run the legs (${{ matrix.names }})
+        env:
+          UNITS: ${{ toJSON(matrix.units) }}
+          OUT: ${{ github.workspace }}/e2e-out
+          E2E_DIR: ${{ github.workspace }}/pipelines/.github/e2e
+          SHA: ${{ needs.plan.outputs.sha }}
+          CFG: ${{ needs.plan.outputs.cfg }}
+          PATROL_MODE: ${{ needs.plan.outputs.mode }}
+          RUN_ID: ${{ github.run_id }}
+          DEPLOY_APPS: ${{ inputs.deploy_apps }}
+          E2E_COMPILE_ONCE: ${{ vars.E2E_COMPILE_ONCE }}
+          GH_TOKEN: ${{ github.token }}
+          LANG: en_US.UTF-8
+          LANGUAGE: en_US:en
+          LC_ALL: en_US.UTF-8
+        run: |
+          CHROME_EXECUTABLE="$(find "$HOME/.cache/ms-playwright" -name chrome -path '*chrome-linux*' | head -1)"
+          export CHROME_EXECUTABLE
+          bash "$E2E_DIR/run_units.sh"
+
+      # One cache entry per runner names the legs that passed in it; see
+      # .github/e2e/passed_units.sh for the key.
+      - name: Name the pass record
+        id: record
+        # A recording's legs ran with doubled limits and hooks: no pass marks.
+        # inputs.record is null in a called run, which records them.
+        if: always() && inputs.record != true
+        env:
+          SHA: ${{ needs.plan.outputs.sha }}
+          CFG: ${{ needs.plan.outputs.cfg }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          units=$(paste -sd+ e2e-out/passed.txt 2>/dev/null || true)
+          if [ -n "$units" ]; then
+            echo "key=e2e-ok-$SHA-$CFG-$RUN_ID-$ATTEMPT-$BIN-$units" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Record the legs that passed
+        if: always() && steps.record.outputs.key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: e2e-out/passed.txt
+          key: ${{ steps.record.outputs.key }}
+
+      # Per leg: its Playwright report, seed logs and (driver_advance) the HDFC
+      # mock gate report, under e2e-out/<leg>/. The attempt is in the name, so a
+      # re-run does not clash with the first run's artifact.
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-runner-${{ matrix.bin }}-reports-${{ github.run_attempt }}
+          path: |
+            e2e-out/summary.md
+            e2e-out/serve-*.log
+            ${{ inputs.record != true && 'e2e-out/*/playwright-report' || '' }}
+            e2e-out/*/*.log
+            e2e-out/*/*.html
+          if-no-files-found: ignore
+
+      # One video.webm per Patrol test, under e2e-out/<leg>/test-results/<test>/.
+      - name: Upload the videos
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-runner-${{ matrix.bin }}-videos-${{ github.run_attempt }}
+          path: e2e-out/*/test-results/**/*.webm
+          if-no-files-found: ignore
+
+      # Per leg: used-backend.json and used-app.json (run_units.sh). They name
+      # wonderWhy's private code, so only the encrypted pack is uploaded.
+      - name: Encrypt what each leg used
+        if: always() && inputs.record
+        run: bash "$GITHUB_WORKSPACE/pipelines/.github/e2e/usage/seal.sh" e2e-out e2e-out/usage.tar.gz.cms
+
+      - name: Upload what each leg used
+        if: always() && inputs.record
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-usage-${{ matrix.bin }}-${{ github.run_attempt }}
+          path: e2e-out/usage.tar.gz.cms
+          if-no-files-found: ignore
+
+      - name: Dump container logs on failure
+        if: failure()
+        env:
+          MOCK: ${{ matrix.mock }}
+        run: |
+          SERVICES="backend nginx kratos"
+          if [ "$MOCK" = "true" ]; then SERVICES="$SERVICES mock-server"; fi
+          docker compose $COMPOSE_FILES -p $PROJECT logs --tail 300 $SERVICES || true
+
+      # Only on our own box: a GitHub runner is thrown away after the job, so
+      # taking the stack down there only costs time.
+      - name: Tear down
+        if: always() && matrix.box
+        run: docker compose $COMPOSE_FILES -p $PROJECT down -v
