@@ -44,8 +44,8 @@
 #     mount (docker/, nginx/, kratos/): the stack         every leg that boots it:
 #                                                         backend functional, e2e,
 #                                                         mobile E2E and suites
-#   compose.session.yml, compose.mcp.yml and the
-#     hydra/hydra-local.yml it mounts: local only         nothing
+#   compose.session.yml, compose.mcp.yml: local only      nothing
+#   hydra/: its own deploy, and no CI stack boots it      nothing
 #   package.json, yarn.lock, bun.lock, .yarnrc.yml        backend (the root
 #                                                         workspace serves only it)
 #   agents/                                               agents
@@ -205,7 +205,7 @@ parts_for() {
     "$FT"/suites/*.json) if [ -f "$1" ]; then legs "$1" "$FT" "$STACK"; fi ;;
     "$FT"/suites/* | "$FT"/tool/* | "$FT"/lib/* | "$FT"/test/* | "$FT"/bin/*) legs "$1" "$FT" "$STACK" ;;
     "$FT"/* | compose.yml | compose.local.yml | docker/* | nginx/* | kratos/*) echo "$STACK" ;;
-    compose.session.yml | compose.mcp.yml | hydra/hydra-local.yml) ;;
+    compose.session.yml | compose.mcp.yml | hydra/*) ;;
     package.json | yarn.lock | bun.lock | .yarnrc.yml) echo "backend:*" ;;
     agents/*) echo "agents:*" ;;
     connectors/*) echo "connector:*" ;;
