@@ -394,10 +394,15 @@ jobs:
           # lost again the suite fails immediately, naming the URL it was about
           # to talk to, instead of quietly hitting a live environment.
           #
+          # hide_error_dialogs: on a busy runner Android says "Pixel Launcher isn't
+          # responding" over our app, which then loses the focus of its text box
+          # and the test fails. A crash of our own app still fails the test.
+          #
           # --record-video: one mp4 per test via `adb shell screenrecord`, pulled
           # into patrol_test/videos/. screenrecord stops itself at 3 minutes;
           # every test runs well under that.
           script: |
+            adb shell settings put global hide_error_dialogs 1
             adb reverse tcp:8080 tcp:80
             adb reverse tcp:4566 tcp:$S3_HOST_PORT
             adb shell 'curl -s -o /dev/null -w "nginx from emulator: %{http_code}\n" http://localhost:8080/api/transporter' || true
@@ -665,6 +670,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot-save -noaudio -no-boot-anim -timezone UTC
           working-directory: flutter/apps/wondermove_mobile
           script: |
+            adb shell settings put global hide_error_dialogs 1
             adb reverse tcp:8080 tcp:80
             adb reverse tcp:4566 tcp:$S3_HOST_PORT
             PATROL_ANALYTICS_ENABLED=false patrol test ${{ matrix.targets }} --dart-define=ENV=e2e --dart-define=E2E_RUN=$E2E_RUN --record-video --verbose
