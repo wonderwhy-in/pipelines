@@ -29,7 +29,15 @@
 #      mock, the browser is also pointed at ministack's published port: the app
 #      gets signed upload and download links to http://ministack:4566, a host
 #      only docker knows. A port that cannot be read only warns.
-#   8. Run its after_cmd, pass or fail; with an after_marker, until it prints
+#   8. Ask wonderWhy's functional-test/bin/server-errors.sh, when it has one,
+#      whether the server answered a call of the tests with an error. When it
+#      did, or that cannot be judged, keep what it says in
+#      $OUT/<leg>/server-errors.txt; after green tests also warn, with a count.
+#      The file names private code, so it must not be a .log or .html: the
+#      workflow uploads those as they are, and this one only encrypted
+#      (usage/seal.sh). For now this only reports: it never changes a leg's
+#      result.
+#   9. Run its after_cmd, pass or fail; with an after_marker, until it prints
 #      it, like a seed. driver_onboarding switches its tenant setting off
 #      there; while it is on, the next legs' seeds cannot add drivers.
 # A red unit does not stop the next one.
@@ -474,6 +482,61 @@ playwright_run() { # id unit limit_minutes
 
 field() { jq -r --arg k "$2" '.[$k] // ""' <<<"$1"; }
 
+# --- Server errors during the tests (step 8 of the header) ---
+
+SERVER_CHECK=$ROOT/functional-test/bin/server-errors.sh
+ACCESS_LOG=$ROOT/nginx/logs/access.log
+CHECK_SINCE="" # when this leg's tests started; empty = they did not
+CHECK_SKIP=0   # the lines the access log had then
+NO_ACCESS_SAID=""
+
+mark_server_logs() {
+  CHECK_SKIP=0
+  [ ! -r "$ACCESS_LOG" ] || CHECK_SKIP=$(wc -l <"$ACCESS_LOG" | tr -d ' ')
+  CHECK_SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+}
+
+# The warnings hold counts only: the repo is public (see the header).
+check_server_errors() { # id targets result
+  local found=$OUT/$1/server-errors.txt t rc
+  local where="see the encrypted server-errors pack, open it with usage/open.sh"
+  local -a targets=() suites=()
+  [ -f "$SERVER_CHECK" ] || return 0
+  # Without it no leg here can be judged, so that is said once.
+  if [ ! -r "$ACCESS_LOG" ]; then
+    if [ "$3" = passed ] && [ -z "$NO_ACCESS_SAID" ]; then
+      echo "::warning::the server's logs cannot be judged on this runner: the web server's access log cannot be read"
+      NO_ACCESS_SAID=1
+    fi
+    return 0
+  fi
+  # patrol_test/suites/fuel_ocr_test.dart is the suite fuel_ocr.
+  IFS=, read -ra targets <<<"$2"
+  for t in ${targets[@]+"${targets[@]}"}; do
+    t=${t##*/}
+    suites+=("${t%_test.dart}")
+  done
+  : >"$found"
+  # shellcheck disable=SC2086 # COMPOSE_FILES is a list of -f flags
+  timeout 60 docker compose $COMPOSE_FILES -p "$PROJECT" logs --no-color --no-log-prefix \
+    --since "$CHECK_SINCE" backend </dev/null 2>>"$found" |
+    bash "$SERVER_CHECK" "$ACCESS_LOG" "$CHECK_SKIP" - ${suites[@]+"${suites[@]}"} >>"$found" 2>&1
+  rc=("${PIPESTATUS[@]}")
+  # No errors found in half a log, or in none, says nothing.
+  if [ "${rc[1]}" -eq 0 ] && [ "${rc[0]}" -ne 0 ]; then rc[1]=2; fi
+  # Nothing found: no file, so nothing is uploaded.
+  if [ "${rc[1]}" -eq 0 ]; then
+    rm -f "$found"
+    return 0
+  fi
+  [ "$3" = passed ] || return 0
+  if [ "${rc[1]}" -eq 1 ]; then
+    echo "::warning::$1: the server answered $(grep -c '^SERVER ERROR during a green run:' "$found") kinds of calls with an error during its green tests, $where"
+  else
+    echo "::warning::$1: the server's logs could not be judged, $where"
+  fi
+}
+
 # --- Recording (see the header) ---
 
 usage_warning() { echo "::warning::$1: $2"; }
@@ -639,6 +702,7 @@ for ((i = 0; i < count; i++)); do
   start=$(date +%s)
   result=passed
   reason=""
+  CHECK_SINCE=""
   fix_run_ids
 
   if [ "$ran" -gt 0 ]; then
@@ -691,6 +755,7 @@ for ((i = 0; i < count; i++)); do
     if ! served_once "$u"; then
       stop_server # its own Patrol run needs port 3005
       echo "::group::$id: Patrol tests ($(field "$u" targets)), limit $limit min"
+      mark_server_logs
       patrol_run "$id" "$(field "$u" app_dir)" "$(field "$u" targets)" "$(field "$u" video)" \
         "$(field "$u" web_timeout)" "$(field "$u" timezone)" "$(field "$u" extra_args)" "$limit"
       rc=$?
@@ -700,6 +765,7 @@ for ((i = 0; i < count; i++)); do
       result=failed reason="its app was not served (see serve-${app##*/}.log)"
     elif ! replaced; then # it may have been replaced while the app compiled
       echo "::group::$id: Patrol tests ($(field "$u" targets)) on the served app, limit $limit min"
+      mark_server_logs
       playwright_run "$id" "$u" "$limit"
       rc=$?
       echo "::endgroup::"
@@ -709,6 +775,10 @@ for ((i = 0; i < count; i++)); do
     elif [ "$rc" -ne 0 ]; then
       result=failed reason="Patrol tests"
     fi
+  fi
+
+  if [ -n "$CHECK_SINCE" ] && ! replaced; then
+    check_server_errors "$id" "$(field "$u" targets)" "$result"
   fi
 
   if [ "$RECORD" = true ] && ! replaced; then usage_collect "$id"; fi

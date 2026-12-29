@@ -94,6 +94,7 @@ case "$1" in
     name=${2#tool/seed_}
     name=${name%.dart}
     echo "seed $name E2E_RUN=${E2E_RUN:-}" >>"$CALLS"
+    [ -z "${HITS:-}" ] || echo "seed $name" >>"$HITS"
     if [ "${3:-}" = "--off" ]; then
       echo "[seed-$name] switched off."
       if [ -n "${OFF_HANG:-}" ]; then exec sleep 30; fi
@@ -116,6 +117,7 @@ if [ -n "${E2E_SERVE_DIR:-}" ]; then
   # web_runner folder, which hold/npx (first on PATH) holds.
   echo "patrol-serve $* @${PWD##*/apps/}" >>"$CALLS"
   echo $$ >>"${CALLS%/*}/serve.pids"
+  [ -z "${HITS:-}" ] || echo compile >>"$HITS"
   [ -z "${SERVE_FAIL:-}" ] || exit 1
   mkdir -p "${CALLS%/*}/web_runner" && cd "${CALLS%/*}/web_runner" &&
     BASE_URL=http://localhost:3005 npx playwright test tests/test.spec.ts
@@ -123,6 +125,7 @@ if [ -n "${E2E_SERVE_DIR:-}" ]; then
   exit 0
 fi
 echo "patrol $* @${PWD##*/apps/}" >>"$CALLS"
+[ -z "${HITS:-}" ] || echo test >>"$HITS"
 target=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -143,6 +146,11 @@ cat >"$BIN/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "docker $*" >>"$CALLS"
 case " $* " in
+  *" logs "*)
+    echo "the backend's log"
+    [ -z "${DOCKER_LOGS_STDERR:-}" ] || echo "$DOCKER_LOGS_STDERR" >&2
+    exit "${DOCKER_LOGS_RC:-0}"
+    ;;
   *" exec "*) exit "${DOCKER_EXEC_RC:-0}" ;;
   *" port ministack 4566 "*)
     echo "${DOCKER_PORT-0.0.0.0:55012}"
@@ -180,6 +188,7 @@ echo "npx $* @${PWD##*/} tz=${PATROL_WEB_TIMEZONE:-} video=${PATROL_WEB_VIDEO:-}
   "ids=$(jq '.origins[0].localStorage | length' "$state" 2>/dev/null)" \
   "origin=$(jq -r '.origins[0].origin' "$state" 2>/dev/null)" >>"$CALLS"
 echo "browser-args ${PATROL_WEB_BROWSER_ARGS:-}" >>"$CALLS"
+[ -z "${HITS:-}" ] || echo test >>"$HITS"
 if [ -n "${PATROL_TEST_REPORT_DIR:-}" ]; then
   mkdir -p "$PATROL_TEST_REPORT_DIR" && echo report >"$PATROL_TEST_REPORT_DIR/index.html"
 fi
@@ -693,6 +702,132 @@ eq "recording, served once: both legs recorded" \
   '["opens home"],["src/suite.beta.leg.ts"]'
 once_apps
 
+echo "run_units.sh: server errors during green tests"
+# The app repo's check, as a stub: it says what it got, prints $SERVER_SAYS and
+# exits $SERVER_RC.
+ACCESS=$WW/nginx/logs/access.log
+CHECK=$WW/functional-test/bin/server-errors.sh
+mkdir -p "${ACCESS%/*}"
+cat >"$CHECK" <<'EOF'
+#!/usr/bin/env bash
+echo "server-errors $*" >>"$CALLS"
+echo "server-errors stdin: $(cat)" >>"$CALLS"
+printf '%s\n' "${SERVER_SAYS:-server errors: none in 3 calls}"
+[ -z "${SERVER_STDERR:-}" ] || echo "$SERVER_STDERR" >&2
+exit "${SERVER_RC:-0}"
+EOF
+FOUND='SERVER ERRORS: in the backend log
+SERVER ERROR during a green run: GET /secret/route (500) x1, it said: hidden text
+SERVER ERROR during a green run: POST /other/route (502) x2'
+checked() { # units [VAR=value...]
+  local units=$1
+  shift
+  printf 'old\nold\nold\n' >"$ACCESS"
+  runner "$units" HITS="$ACCESS" "$@"
+}
+asked() { sed -n 's/^server-errors \([^s]\)/\1/p' "$LOG" | paste -sd, -; }
+server_log() { cat "$TMP/out/$1/server-errors.txt" 2>/dev/null; }
+# The files of the last run that hold $1.
+holding() { (cd "$TMP/out" && grep -rlF -- "$1" . | sort | paste -sd, -); }
+judged="see the encrypted server-errors pack, open it with usage/open.sh"
+
+checked "[$EPS]" SERVER_RC=1 SERVER_SAYS="$FOUND"
+eq "server errors on a green leg: the leg stays passed" "$RC:$(passed_now)" "0:suite.eps"
+has "server errors on a green leg: a warning with their count" "$TMP/runner.log" \
+  "::warning::suite.eps: the server answered 2 kinds of calls with an error during its green tests, $judged"
+eq "server errors on a green leg: the file holds what was said" "$(server_log suite.eps)" "$FOUND"
+eq "server errors on a green leg: in no other file of the results" "$(holding "hidden text")" "./suite.eps/server-errors.txt"
+hasnt "server errors on a green leg: no route in the public log" "$TMP/runner.log" "/route"
+hasnt "server errors on a green leg: no error text in the public log" "$TMP/runner.log" "hidden text"
+has "the backend's log since the tests started, of the stack" "$LOG" \
+  "docker compose -f compose.yml -f compose.mock.yml -p e2e-1 logs --no-color --no-log-prefix --since $(date -u +%Y-)"
+eq "the backend's log is what the check reads" "$(grep -c "^server-errors stdin: the backend's log$" "$LOG")" 1
+eq "the lines before the tests are skipped, the seed's too" "$(asked)" "$ACCESS 4 - e"
+
+checked "[$ALPHA,$BETA]"
+eq "no server errors: exit 0" "$RC" 0
+eq "no server errors: no warning" "$(grep -c '^::warning::' "$TMP/runner.log")" 0
+eq "no server errors: no file, so nothing to upload" "$(cd "$TMP/out" && find . -name 'server-errors*')" ""
+eq "each leg has its own start and its own suite names" "$(asked)" \
+  "$ACCESS 4 - alpha,$ACCESS 7 - b1 b2"
+
+rm -f "$ACCESS"
+runner "[$(jq -c '.seeds = []' <<<"$EPS")]" HITS="$ACCESS"
+eq "no access log yet when the tests start: nothing is skipped" "$(asked)" "$ACCESS 0 - e"
+
+UNREAD="::warning::the server's logs cannot be judged on this runner: the web server's access log cannot be read"
+rm -f "$ACCESS"
+runner "[$ALPHA,$BETA]"
+eq "no access log: the legs pass" "$RC:$(passed_now)" "0:journey.alpha suite.beta"
+eq "no access log: one warning for the runner, not one per leg" "$(grep '^::warning::' "$TMP/runner.log")" "$UNREAD"
+eq "no access log: no file" "$(cd "$TMP/out" && find . -name 'server-errors*')" ""
+hasnt "no access log: the check is not run" "$LOG" "server-errors"
+
+printf 'old\n' >"$ACCESS"
+chmod 000 "$ACCESS"
+if [ -r "$ACCESS" ]; then
+  echo "  skip an access log that cannot be read: this user reads every file"
+else
+  runner "[$ALPHA,$BETA]"
+  eq "an access log that cannot be read: one warning" "$(grep '^::warning::' "$TMP/runner.log")" "$UNREAD"
+  hasnt "an access log that cannot be read: no shell error" "$TMP/runner.log" "Permission denied"
+fi
+chmod 644 "$ACCESS"
+
+rm -f "$ACCESS"
+runner "[$EPS]" PATROL_FAIL=e_test
+eq "no access log, a red leg: no warning" "$(grep -c '^::warning::' "$TMP/runner.log")" 0
+
+checked "[$EPS]" SERVER_STDERR="hidden on stderr" DOCKER_LOGS_STDERR="docker on stderr" SERVER_RC=1 SERVER_SAYS="$FOUND"
+hasnt "the check's stderr: not in the public log" "$TMP/runner.log" "hidden on stderr"
+hasnt "docker's stderr: not in the public log" "$TMP/runner.log" "docker on stderr"
+eq "the check's stderr: kept in the file only" "$(holding "hidden on stderr")" "./suite.eps/server-errors.txt"
+eq "docker's stderr: kept in the file only" "$(holding "docker on stderr")" "./suite.eps/server-errors.txt"
+
+checked "[$EPS]" SERVER_RC=127 SERVER_SAYS="hidden crash"
+has "a check that fails: not judged" "$TMP/runner.log" "::warning::suite.eps: the server's logs could not be judged, $judged"
+hasnt "a check that fails: its words are not in the public log" "$TMP/runner.log" "hidden crash"
+eq "a check that fails: its words are in the file only" "$(holding "hidden crash")" "./suite.eps/server-errors.txt"
+
+once_apps wm
+checked "[$ALPHA,$BETA2]" SERVER_RC=1 SERVER_SAYS="$FOUND"
+eq "served once, server errors: exit 0" "$RC" 0
+eq "served once: the compile's lines are skipped too" "$(asked)" \
+  "$ACCESS 5 - alpha,$ACCESS 8 - b1 b2"
+eq "served once: a warning for each leg" "$(grep -c '^::warning::.*answered 2 kinds' "$TMP/runner.log")" 2
+once_apps
+
+checked "[$EPS]" SERVER_RC=2 SERVER_SAYS="server errors: no access log"
+eq "logs that cannot be judged: the leg stays passed" "$RC:$(passed_now)" "0:suite.eps"
+has "logs that cannot be judged: a warning" "$TMP/runner.log" "::warning::suite.eps: the server's logs could not be judged, $judged"
+eq "logs that cannot be judged: the reason is in the file" "$(server_log suite.eps)" "server errors: no access log"
+
+checked "[$EPS]" DOCKER_LOGS_RC=124
+eq "the backend's log is not read: the leg stays passed" "$RC:$(passed_now)" "0:suite.eps"
+has "the backend's log is not read: not judged" "$TMP/runner.log" "::warning::suite.eps: the server's logs could not be judged"
+
+checked "[$EPS]" PATROL_FAIL=e_test SERVER_RC=1 SERVER_SAYS="$FOUND"
+eq "a red leg: exit 1" "$RC" 1
+eq "a red leg: the file is kept" "$(server_log suite.eps)" "$FOUND"
+eq "a red leg: no warning" "$(grep -c '^::warning::' "$TMP/runner.log")" 0
+
+checked "[$EPS]" PATROL_FAIL=e_test
+eq "a red leg without server errors: no file" "$(cd "$TMP/out" && find . -name 'server-errors*')" ""
+
+checked "[$EPS]" PATROL_FAIL=e_test DOCKER_LOGS_RC=1
+eq "a red leg that cannot be judged: the file is kept" "$(server_log suite.eps)" "server errors: none in 3 calls"
+
+checked "[$EPS]" SEED_SILENT=e E2E_SEED_WAIT_TRIES=1
+hasnt "no tests ran: the server is not judged" "$LOG" "server-errors"
+
+rm -f "$CHECK"
+checked "[$EPS]" SERVER_RC=1
+eq "an app repo without the check: the leg passes" "$RC:$(passed_now)" "0:suite.eps"
+hasnt "an app repo without the check: the backend's log is not asked" "$LOG" " logs "
+absent "an app repo without the check: no file" "$TMP/out/suite.eps/server-errors.txt"
+hasnt "an app repo without the check: nothing is said of the server" "$TMP/runner.log" "the server"
+rm -rf "$WW/nginx"
+
 echo "usage: encrypted upload"
 SEAL=$TMP/seal
 mkdir -p "$SEAL/out/journey.alpha/playwright-report" "$SEAL/out/suite.beta" "$SEAL/out/.raw/journey.alpha" "$SEAL/two"
@@ -700,6 +835,7 @@ echo '{"used":{"src/secret.ts":["f"]}}' >"$SEAL/out/journey.alpha/used-backend.j
 echo '{"tests":{}}' >"$SEAL/out/journey.alpha/used-app.json"
 echo '{"passed":true}' >"$SEAL/out/suite.beta/used-app.json"
 echo steps >"$SEAL/out/journey.alpha/playwright-report/index.html"
+echo "GET /secret/route" >"$SEAL/out/journey.alpha/server-errors.txt"
 echo raw >"$SEAL/out/.raw/journey.alpha/used-app.json"
 for name in own other; do
   openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=test \
@@ -760,6 +896,40 @@ eq "nothing recorded: one warning" "$(cat "$SEAL/seal.log")" \
   "::warning::nothing recorded is uploaded: no leg has a used-*.json"
 absent "nothing recorded: nothing to upload" "$SEAL/none.cms"
 
+# The server errors' pack: the same scripts, other files.
+seal_errors() { # results out cert
+  SEAL_FILES=server-errors.txt bash "$HERE/usage/seal.sh" "$1" "$2" "$3" >"$SEAL/seal.log" 2>&1
+}
+seal_errors "$SEAL/out" "$SEAL/errors/e2e-server-errors-1-1/server-errors.tar.gz.cms" "$SEAL/own.crt"
+eq "server errors: no folder for the pack, no file" "$?:$(find "$SEAL/errors" -type f 2>/dev/null)" "0:"
+mkdir -p "$SEAL/errors/e2e-server-errors-1-1"
+PACK=$SEAL/errors/e2e-server-errors-1-1/server-errors.tar.gz.cms
+seal_errors "$SEAL/out" "$PACK" "$SEAL/own.crt"
+eq "server errors: sealed, says how many" "$?:$(cat "$SEAL/seal.log")" "0:Encrypted 1 result files."
+hasnt "server errors: the pack is not readable" "$PACK" "secret"
+E2E_USAGE_KEY="$SEAL/own.key" bash "$HERE/usage/open.sh" "$SEAL/errors" "$SEAL/errors-open" >"$SEAL/open.log" 2>&1
+eq "server errors: open.sh opens the pack" "$?" 0
+eq "server errors: the pack holds these files only" \
+  "$(cd "$SEAL/errors-open" && find . -type f | sort | paste -sd, -)" "./journey.alpha/server-errors.txt"
+eq "server errors: unchanged" "$(cat "$SEAL/errors-open/journey.alpha/server-errors.txt")" "GET /secret/route"
+mkdir -p "$SEAL/clean/suite.beta"
+echo '{}' >"$SEAL/clean/suite.beta/used-app.json"
+echo old >"$SEAL/clean.cms"
+seal_errors "$SEAL/clean" "$SEAL/clean.cms" "$SEAL/own.crt"
+eq "no leg has server errors: nothing is said" "$?:$(cat "$SEAL/seal.log")" "0:"
+absent "no leg has server errors: nothing to upload" "$SEAL/clean.cms"
+seal_errors "$SEAL/clean" "$SEAL/clean.cms" "$SEAL/no.crt"
+eq "no server errors and no certificate: nothing is said" "$(cat "$SEAL/seal.log")" ""
+seal_errors "$SEAL/no-results" "$SEAL/clean.cms" "$SEAL/own.crt"
+eq "no results folder: nothing is said" "$?:$(cat "$SEAL/seal.log")" "0:"
+seal_errors "$SEAL/out" "$SEAL/nocert.cms" "$SEAL/no.crt"
+eq "server errors, no certificate: exit 0 and one warning" "$?:$(cat "$SEAL/seal.log")" \
+  "0:::warning::server-errors.txt is not uploaded: the certificate is missing"
+absent "server errors, no certificate: nothing to upload" "$SEAL/nocert.cms"
+seal_errors "$SEAL/out" "$SEAL/badcert.cms" "$SEAL/bad.crt"
+has "server errors, encryption fails: a warning" "$SEAL/seal.log" "::warning::server-errors.txt is not uploaded: encryption failed"
+absent "server errors, encryption fails: nothing to upload" "$SEAL/badcert.cms"
+
 eq "the repo's certificate is one" \
   "$(openssl x509 -in "$HERE/usage/recording.crt" -noout -subject 2>/dev/null | grep -c 'e2e-usage')" 1
 eq "no private key in the repo" "$(grep -rl 'PRIVATE KEY-----' "$HERE/usage")" ""
@@ -772,6 +942,45 @@ eq "workflow: the recording's upload names only the encrypted pack" \
 eq "workflow: the pack is sealed by seal.sh" \
   "$(step 'Encrypt what each leg used' | grep -c 'usage/seal.sh" e2e-out e2e-out/usage.tar.gz.cms$')" 1
 eq "workflow: no upload or cache names a plain list" "$(grep -E '^ *(path: )?e2e-out/.*used' "$WORKFLOW" | grep -vc 'usage.tar.gz.cms')" 0
+eq "workflow: the server errors upload names only the encrypted pack" \
+  "$(step 'Upload the server errors' | grep -E '^ *path:' | sed 's/^ *//')" "path: e2e-out/server-errors.tar.gz.cms"
+eq "workflow: the server errors are sealed by seal.sh" \
+  "$(step 'Encrypt the server errors' | grep -c 'usage/seal.sh" e2e-out e2e-out/server-errors.tar.gz.cms$')" 1
+eq "workflow: seal.sh is told the file run_units.sh writes" \
+  "$(step 'Encrypt the server errors' | sed -n 's/^ *SEAL_FILES: //p')" server-errors.txt
+for name in 'Encrypt the server errors' 'Upload the server errors'; do
+  eq "workflow: $name, in every run, also when not recording" \
+    "$(step "$name" | sed -n 's/^ *if: //p')" 'always()'
+done
+# shellcheck disable=SC2016 # the workflow's own expressions
+has "workflow: the server errors artifact has the runner and the attempt" <(step 'Upload the server errors') \
+  'name: e2e-server-errors-${{ matrix.bin }}-${{ github.run_attempt }}'
+has "workflow: no server errors, no artifact" <(step 'Upload the server errors') "if-no-files-found: ignore"
+# Every e2e-out path that an upload or cache step names, and whether one of them
+# takes the plain file, by name, pattern or folder.
+uploaded() {
+  awk '/^      - / { if (up) printf "%s", block; block = ""; up = 0 }
+       /uses: actions\/(upload-artifact|cache)/ { up = 1 }
+       { block = block $0 "\n" }
+       END { if (up) printf "%s", block }' "$WORKFLOW" | grep -oE "e2e-out[^ '}]*"
+}
+takes() { # file paths...
+  local file=$1 p
+  shift
+  for p in "$@"; do
+    # shellcheck disable=SC2053 # p is a pattern
+    if [[ $file == $p || $file == ${p%/}/* ]]; then echo "$p"; fi
+  done
+}
+set -f
+# shellcheck disable=SC2046 # one path per word, not expanded
+eq "workflow: no upload or cache takes the plain server errors file" \
+  "$(takes e2e-out/suite.eps/server-errors.txt $(uploaded))" ""
+# shellcheck disable=SC2046
+eq "workflow: that check sees the upload of a leg's logs" \
+  "$(takes e2e-out/suite.eps/seed-1.log $(uploaded))" 'e2e-out/*/*.log'
+set +f
+
 eq "workflow: a recording does not upload the Playwright report" \
   "$(step 'Upload the reports' | grep -F 'playwright-report' | sed 's/^ *//')" \
   "\${{ inputs.record != true && 'e2e-out/*/playwright-report' || '' }}"

@@ -4,8 +4,10 @@
 #   gh run download <run id> -p 'e2e-usage-*' -D <folder>
 #   open.sh <folder> <out folder>
 #
-# Decrypts and unpacks every runner's lists (seal.sh) into
-# <out folder>/<leg>/used-*.json; a later attempt's replace an earlier one's.
+# The same for the server errors: -p 'e2e-server-errors-*'.
+#
+# Decrypts and unpacks every runner's pack (seal.sh) into <out folder>/<leg>/:
+# used-*.json or server-errors.txt; a later attempt's replace an earlier one's.
 # The private key is not in any repo: E2E_USAGE_KEY, else
 # ~/.config/ww-e2e-usage/recording.key. Keep the out folder out of this repo too.
 set -uo pipefail

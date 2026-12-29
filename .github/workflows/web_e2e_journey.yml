@@ -34,6 +34,11 @@
 # re-run of a red runner runs only its red legs. So a commit's leg passes once,
 # whichever run passed it: a Deploy, a Branch_Check or a re-run.
 #
+# Server errors: when the server answered a call of a leg with an error, or its
+# logs could not be judged, what was found goes into the artifact
+# e2e-server-errors-<runner>-<attempt>, encrypted like a recording's (open it
+# with .github/e2e/usage/open.sh). It does not fail the leg.
+#
 # Recording (input record, only by hand): also records which backend and app
 # source files each leg uses, into the artifacts e2e-usage-<runner>-<attempt>,
 # and runs the legs that passed before too. It builds in debug and records no
@@ -471,6 +476,22 @@ jobs:
         with:
           name: e2e-usage-${{ matrix.bin }}-${{ github.run_attempt }}
           path: e2e-out/usage.tar.gz.cms
+          if-no-files-found: ignore
+
+      # Per leg: server-errors.txt (run_units.sh), only when something was found
+      # or could not be judged. It names private code too: only encrypted.
+      - name: Encrypt the server errors
+        if: always()
+        env:
+          SEAL_FILES: server-errors.txt
+        run: bash "$GITHUB_WORKSPACE/pipelines/.github/e2e/usage/seal.sh" e2e-out e2e-out/server-errors.tar.gz.cms
+
+      - name: Upload the server errors
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-server-errors-${{ matrix.bin }}-${{ github.run_attempt }}
+          path: e2e-out/server-errors.tar.gz.cms
           if-no-files-found: ignore
 
       - name: Dump container logs on failure
