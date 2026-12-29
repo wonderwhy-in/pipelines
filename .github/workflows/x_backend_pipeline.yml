@@ -20,10 +20,19 @@ on:
         description: 'Space-separated jobs and legs to run; empty = all'
         type: string
         default: ''
+      # See .github/e2e/long_jobs_queued.sh.
+      long_jobs:
+        description: 'The long test jobs this run also has, as in their job names, comma-separated ("Web E2E,Android E2E"): the other jobs queue behind them. Empty = do not wait.'
+        type: string
+        default: ''
 
 jobs:
   find_latest_version:
     runs-on: ubuntu-latest
+    # actions: read lists the run's jobs, for long_jobs.
+    permissions:
+      actions: read
+      contents: read
     outputs:
       latest_version: ${{ steps.get_version.outputs.latest_version }}
     steps:
@@ -40,6 +49,25 @@ jobs:
           latest_version=$(git log -1 --format=%H)
           echo "latest_version=$latest_version" >> $GITHUB_OUTPUT
           echo "Resolved ${{ inputs.branch }} to $latest_version"
+      # Every job below needs this one, so it ends only once the long test jobs
+      # are queued: GitHub then gives those their runners first.
+      - name: Check out pipelines repo for the scripts
+        if: inputs.long_jobs != ''
+        continue-on-error: true
+        uses: actions/checkout@v5
+        with:
+          path: pipelines
+          sparse-checkout: .github/e2e
+      - name: Let the long test jobs queue first
+        if: inputs.long_jobs != ''
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LONG_JOBS: ${{ inputs.long_jobs }}
+        run: |
+          IFS=, read -ra kinds <<<"$LONG_JOBS"
+          bash pipelines/.github/e2e/long_jobs_queued.sh "$GITHUB_RUN_ID" "${kinds[@]}"
 
   # Two parts of about the same length, side by side. A new check goes in one of
   # them, with that part in its "if". deploy_qa waits for both.

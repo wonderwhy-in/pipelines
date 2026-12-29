@@ -14,10 +14,12 @@
 #                means no suites.
 # units_file     a JSON object keyed by unit id (journey.<name>, suite.<leg>):
 #                {"journey.x": {"minutes": 16.4, "first": true, "alone": false}}
-#                minutes: number > 0 (default 5, with a warning). first: this
-#                unit runs first in its bin, one per bin (default false). alone:
-#                its own bin (default false). Any other field is an error. Ids
-#                that are not picked this run are ignored.
+#                minutes: number > 0 (default 5, with a warning): what its
+#                seeds and tests took in the last runs, plus 0.7 for a unit
+#                that needs the mock (the backend restarts before it). first:
+#                this unit runs first in its bin, one per bin (default false).
+#                alone: its own bin (default false). Any other field is an
+#                error. Ids that are not picked this run are ignored.
 # passed         space-separated unit ids that already passed on this commit; dropped.
 # box_legs_json  JSON list of leg names (journey names, suite legs) that must run
 #                on the self-hosted box. Default [].

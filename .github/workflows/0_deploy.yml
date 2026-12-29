@@ -77,6 +77,7 @@ jobs:
     uses: ./.github/workflows/x_backend_pipeline.yml
     with:
       branch: ${{ needs.resolve.outputs.sha }}
+      long_jobs: 'Web E2E'
     secrets: inherit
 
   web:
@@ -85,6 +86,7 @@ jobs:
     uses: ./.github/workflows/x_web_pipeline.yml
     with:
       branch: ${{ needs.resolve.outputs.sha }}
+      long_jobs: 'Web E2E'
     secrets: inherit
 
   # The full journey (real UI, real backend, offline OCR/HDFC mocks) on the exact

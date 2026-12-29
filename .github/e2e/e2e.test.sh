@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tests for the web E2E runner scripts: passed_units.sh, replaced.sh and
-# run_units.sh (with stub dart, patrol, flutter and docker commands).
+# Tests for the web E2E runner scripts: passed_units.sh, replaced.sh,
+# long_jobs_queued.sh and run_units.sh (with stub dart, patrol, flutter and
+# docker commands).
 #
 #   bash .github/e2e/e2e.test.sh
 set -uo pipefail
@@ -71,6 +72,101 @@ eq "an unresolved newest run is passed over for a resolved one" \
 echo "not json" >"$TMP/runs.json"
 got=$(E2E_RUNS_JSON="$TMP/runs.json" bash "$HERE/replaced.sh" 100 web 2>/dev/null)
 eq "an answer that is not JSON: nothing, no failure" "$?:$got" "0:"
+
+echo "long_jobs_queued.sh"
+# A job: <name> <status> [conclusion]
+j() { jq -cn --arg n "$1" --arg s "$2" --arg c "${3:-}" '{name: $n, status: $s, conclusion: (if $c == "" then null else $c end)}'; }
+page() { local IFS=,; printf '{"jobs":[%s]}\n' "$*"; }
+answers() { # one answer per read, in a new dir $LONG
+  local n=0 a
+  LONG=$(mktemp -d "$TMP/long.XXXXXX")
+  for a in "$@"; do
+    n=$((n + 1))
+    printf '%s\n' "$a" >"$LONG/$n.json"
+  done
+}
+waits() { # kinds...; SAID and RC get what it said and its exit code
+  SAID=$(E2E_JOBS_DIR="$LONG" LONG_JOBS_PAUSE=0.1 LONG_JOBS_GRACE="${GRACE:-30}" \
+    LONG_JOBS_LIMIT="${LIMIT:-10}" bash "$HERE/long_jobs_queued.sh" 100 "$@" 2>&1)
+  RC=$?
+  # The seconds depend on the machine.
+  SAID=$(printf '%s' "$SAID" | sed -E 's/(waited|after) [0-9]+s/\1 Ns/')
+}
+WPLAN=$(j "e2e / Web E2E (plan)" completed success)
+WJOB=$(j "e2e / Web E2E (suite.salary suite.fuel_rules)" queued)
+APLAN=$(j "mobile / Android E2E (plan)" completed success)
+AJOB=$(j "mobile / Android E2E Suite (mobile_owner)" queued)
+OTHER=$(j "backend / find_latest_version" in_progress)
+MISSED="::notice::long jobs not seen in the queue after Ns, going on without:"
+
+answers "$(page "$OTHER")" "$(page "$OTHER" "$(j "e2e / Web E2E (plan)" in_progress)")" "$(page "$OTHER" "$WPLAN" "$WJOB")"
+waits "Web E2E"
+eq "no plan, then running, then jobs queued" "$RC:$SAID" "0:Web E2E: done, jobs queued (waited Ns, read 3)"
+
+answers "$(page "$WPLAN")" "$(page "$WPLAN" "$WJOB")"
+waits "Web E2E"
+eq "the jobs show one read after the plan" "$RC:$SAID" "0:Web E2E: done, jobs queued (waited Ns, read 2)"
+
+answers "$(page "$WPLAN" "$WJOB")" "$(page "$WPLAN" "$WJOB" "$APLAN" "$AJOB")"
+waits "Web E2E" "Android E2E"
+eq "two kinds, one later than the other" "$RC:$SAID" \
+  "0:Web E2E: done, jobs queued (waited Ns, read 1)
+Android E2E: done, jobs queued (waited Ns, read 2)"
+
+answers "$(page "$WPLAN")"
+GRACE=1 waits "Web E2E"
+has "a plan with no jobs: goes on after the short wait" <(echo "$SAID") "Web E2E: done, nothing to run (waited Ns"
+hasnt "a plan with no jobs: not at the first read" <(echo "$SAID") "read 1)"
+eq "a plan with no jobs: exit 0, no notice" "$RC:$(grep -c '::notice::' <<<"$SAID")" "0:0"
+
+for conclusion in failure skipped; do
+  answers "$(page "$(j "e2e / Web E2E (plan)" completed "$conclusion")")"
+  waits "Web E2E"
+  eq "plan $conclusion: done at once" "$RC:$SAID" "0:Web E2E: done, its plan did not succeed (waited Ns, read 1)"
+done
+
+answers
+LIMIT=1 waits "Web E2E"
+eq "API error every time: exit 0 and one notice" "$RC:$SAID" "0:$MISSED Web E2E"
+answers "not json"
+LIMIT=1 waits "Web E2E"
+eq "an answer that is not JSON: exit 0 and one notice" "$RC:$SAID" "0:$MISSED Web E2E"
+
+answers "$(page "$WPLAN" "$WJOB" "$(j "mobile / Android E2E (plan)" in_progress)")"
+LIMIT=1 waits "Web E2E" "Android E2E"
+eq "limit reached: the notice names the missing kind only" "$RC:$SAID" \
+  "0:Web E2E: done, jobs queued (waited Ns, read 1)
+$MISSED Android E2E"
+
+answers "$(page "$WPLAN" "$AJOB" "$(j "mobile / Android E2E (journeys)" queued)")"
+LIMIT=1 GRACE=30 waits "Web E2E"
+eq "a phone job does not count for Web E2E" "$RC:$SAID" "0:$MISSED Web E2E"
+answers "$(page "$APLAN" "$AJOB")"
+waits "Android E2E"
+eq "a suite job counts for Android E2E" "$RC:$SAID" "0:Android E2E: done, jobs queued (waited Ns, read 1)"
+
+# The real call: gh prints one JSON document per page.
+mkdir -p "$TMP/ghbin"
+cat >"$TMP/ghbin/gh" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >"$TMP/gh.args"
+cat "$TMP/pages.json"
+EOF
+chmod +x "$TMP/ghbin/gh"
+{
+  page "$WPLAN"
+  page "$WJOB"
+} >"$TMP/pages.json"
+got=$(PATH="$TMP/ghbin:$PATH" GITHUB_REPOSITORY=o/r LONG_JOBS_PAUSE=0.1 LONG_JOBS_LIMIT=1 \
+  bash "$HERE/long_jobs_queued.sh" 100 "Web E2E")
+eq "more than one page of jobs" "$?:${got% (*}" "0:Web E2E: done, jobs queued"
+eq "gh is asked for every page of the run's jobs" "$(cat "$TMP/gh.args")" \
+  "api --paginate repos/o/r/actions/runs/100/jobs?per_page=100"
+
+bash "$HERE/long_jobs_queued.sh" 100 >/dev/null 2>&1
+eq "no kind: exit 2" "$?" 2
+bash "$HERE/long_jobs_queued.sh" main "Web E2E" >/dev/null 2>&1
+eq "a run id that is no number: exit 2" "$?" 2
 
 echo "run_units.sh"
 # A fake wonderWhy checkout and stub commands that log their calls.

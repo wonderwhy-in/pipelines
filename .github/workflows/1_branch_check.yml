@@ -72,6 +72,7 @@ jobs:
       agents: ${{ steps.stacks.outputs.agents }}
       tally: ${{ steps.stacks.outputs.tally }}
       connector: ${{ steps.stacks.outputs.connector }}
+      long_jobs: ${{ steps.long.outputs.jobs }}
     steps:
       - name: Check out pipelines repo for actions
         uses: actions/checkout@v5
@@ -102,6 +103,23 @@ jobs:
           scope: ${{ inputs.scope }}
           base: ${{ inputs.base }}
 
+      # The backend and web pipelines queue their jobs behind these long ones.
+      # Mobile has phone jobs when it runs whole or names a phone leg, not for
+      # its lint and unit tests alone.
+      - name: Name the long test jobs of this run
+        id: long
+        env:
+          E2E: ${{ steps.stacks.outputs.e2e }}
+          MOBILE: ${{ steps.stacks.outputs.mobile }}
+          MOBILE_ONLY: ${{ steps.stacks.outputs.mobile_only }}
+        run: |
+          jobs=""
+          if [ "$E2E" = true ]; then jobs="Web E2E"; fi
+          if [ "$MOBILE" = true ] && [[ -z "$MOBILE_ONLY" || "$MOBILE_ONLY" == *e2e:* || "$MOBILE_ONLY" == *suite:* ]]; then
+            jobs="${jobs:+$jobs,}Android E2E"
+          fi
+          echo "jobs=$jobs" >>"$GITHUB_OUTPUT"
+
   backend:
     needs: plan
     if: needs.plan.outputs.backend == 'true'
@@ -110,6 +128,7 @@ jobs:
       branch: ${{ needs.plan.outputs.sha }}
       tests_only: true
       only: ${{ needs.plan.outputs.backend_only }}
+      long_jobs: ${{ needs.plan.outputs.long_jobs }}
     secrets: inherit
 
   web:
@@ -120,6 +139,7 @@ jobs:
       branch: ${{ needs.plan.outputs.sha }}
       tests_only: true
       only: ${{ needs.plan.outputs.web_only }}
+      long_jobs: ${{ needs.plan.outputs.long_jobs }}
     secrets: inherit
 
   e2e_journey:
