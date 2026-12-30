@@ -1,6 +1,9 @@
 # One Deploy run per commit. Tick backend, web or both.
 # Each pipeline runs its own tests and QA deploy.
 # The web E2E runs once, for both.
+# Then the report job marks the wonderWhy commit "QA app": success when every
+# ticked app passed its tests, its QA deploy and the E2E, else failure. wonderWhy
+# reads this run to know if the commit may go to prod.
 # Each prod deploy waits for its own pipeline and the E2E, then for approval
 # (environment magnum).
 # A newer Deploy run of the same apps stops this run's E2E (that check lives in
@@ -101,6 +104,50 @@ jobs:
     secrets:
       REPO_READ_TOKEN: ${{ secrets.REPO_READ_TOKEN }}
       GHRC_SECRET_KEY: ${{ secrets.GHRC_SECRET_KEY }}
+
+  # One verdict per app, with the same needs as that app's prod job. wonderWhy
+  # trusts the job's success together with the commit SHA in its name.
+  qa_passed_backend:
+    name: qa_passed backend ${{ needs.resolve.outputs.sha }}
+    needs: [resolve, backend, e2e]
+    if: ${{ inputs.backend }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: echo "Backend passed QA"
+
+  qa_passed_web:
+    name: qa_passed web ${{ needs.resolve.outputs.sha }}
+    needs: [resolve, web, e2e]
+    if: ${{ inputs.web }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: echo "Web passed QA"
+
+  # Marks the wonderWhy commit, also after a failure, a skip or a cancel. Never
+  # put a prod job in its needs: an approval can take days. Keep the job id
+  # "report" without a name: wonderWhy reads the verdicts once it has started.
+  report:
+    needs: [resolve, backend, web, e2e, qa_passed_backend, qa_passed_web]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Mark the wonderWhy commit
+        env:
+          GH_TOKEN: ${{ secrets.QA_REPORT_KEY }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          BRANCH: ${{ inputs.branch }}
+          BACKEND: ${{ inputs.backend }}
+          WEB: ${{ inputs.web }}
+          BACKEND_RESULT: ${{ needs.qa_passed_backend.result }}
+          WEB_RESULT: ${{ needs.qa_passed_web.result }}
+        run: bash .github/report/report.sh
 
   prod_backend:
     needs: [resolve, backend, e2e]
