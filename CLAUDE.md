@@ -6,7 +6,7 @@ Everything is under `.github/`: workflows, actions, legs, e2e.
 
 Workflows starting with `x_` are reusable (`workflow_call`), not dispatched.
 
-0_Deploy is the one run per commit: it calls X_Backend_Pipeline and X_Web_Pipeline (tests + QA deploy), runs the web E2E once, then the two prod deploys.
+0_Deploy is the one run per commit: it calls X_Backend_Pipeline and X_Web_Pipeline (tests + QA deploy), runs the web E2E once, then the two prod deploys. Its report job marks the wonderWhy commit with the status `QA app` (`.github/report/report.sh`, tests next to it; secret `QA_REPORT_KEY`), and wonderWhy reads the `qa_passed_*` jobs to decide what may go to prod, so keep their ids and names and the job id `report`. The build and ship steps of the backend and web deploys live in wonderWhy (`.github/actions`), taken from its main.
 
 The pipelines 1_Branch_Check calls (x_backend_pipeline, x_web_pipeline, 0_deploy_mobile, 0_deploy_agent, 0_deploy_connector, 0_tally_sync_pipeline) take `tests_only: true`: their test jobs run and every deploy or store job is skipped. 1_Branch_Check does this to test a wonderWhy branch without deploying it; its folder map is `.github/actions/branch_stacks/branch_stacks.sh` (tests next to it). A new deploy job in any of them needs `if: ${{ !inputs.tests_only }}`.
 
