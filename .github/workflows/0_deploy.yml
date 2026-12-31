@@ -5,7 +5,8 @@
 # ticked app passed its tests, its QA deploy and the E2E, else failure. wonderWhy
 # reads this run to know if the commit may go to prod.
 # Each prod deploy waits for its own pipeline and the E2E, then for approval
-# (environment magnum).
+# (environment magnum), given here or by the job prod of wonderWhy's 0_Deploy.
+# The web prod deploy ships the zip that the web QA deploy built.
 # A newer Deploy run of the same apps stops this run's E2E (that check lives in
 # web_e2e_journey.yml). To ship an older commit, dispatch Deploy again with its SHA.
 

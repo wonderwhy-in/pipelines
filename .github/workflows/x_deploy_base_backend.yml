@@ -24,7 +24,7 @@ jobs:
       - name: Check out pipelines repo for actions
         uses: actions/checkout@v5
 
-      # The build and ship steps live in wonderWhy, shared with its own prod deploy.
+      # The build and ship steps live in wonderWhy.
       # Always its main, also when an older commit is deployed.
       - name: Check out the shared build and ship steps
         uses: actions/checkout@v5
@@ -54,6 +54,8 @@ jobs:
           version: ${{ inputs.versionToBuild }}
           env: ${{ inputs.environment == 'qa' && 'qa' || 'prod' }}
 
+      # Never upload backend.zip as an artifact: artifacts of a public repo are
+      # public, and it holds server code and secrets.
       # The names are those of the GitHub environment's secrets and variables.
       - uses: ./steps/.github/actions/ship_backend
         with:

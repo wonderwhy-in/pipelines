@@ -1,4 +1,8 @@
 name: X_Deploy_Base_Web
+# Deploy the web apps at one commit to one environment. Called by
+# x_web_pipeline.yml (environment qa, after the tests) and by 0_deploy.yml
+# (environment magnum, prod) in the same run. QA builds the web zip and keeps it
+# as the artifact web-<sha>; prod ships that zip, and builds only without it.
 on:
   workflow_call:
     inputs:
@@ -44,7 +48,7 @@ jobs:
       - name: check out repository for actions
         uses: actions/checkout@v5
 
-      # The build and ship steps live in wonderWhy, shared with its own prod deploy.
+      # The build and ship steps live in wonderWhy.
       # Always its main, also when an older commit is deployed.
       - name: Check out the shared build and ship steps
         uses: actions/checkout@v5
@@ -56,7 +60,30 @@ jobs:
           ref: main
           sparse-checkout: .github/actions
 
+      # Prod ships what QA built earlier in this run. No artifact: an older run,
+      # more than 7 days ago, or QA did not get to the upload.
+      - name: Get the web zip QA built
+        if: inputs.environment != 'qa'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: web-${{ inputs.versionToBuild }}
+          path: wonderWhy
+
+      - name: Test the zip from QA
+        id: qa_zip
+        if: inputs.environment != 'qa'
+        run: |
+          if unzip -tq wonderWhy/webDeploy.zip; then
+            echo "usable=true" >> "$GITHUB_OUTPUT"
+            echo "Shipping the web zip QA built."
+          else
+            echo "::warning::No usable web zip from the QA deploy of this run: building it now."
+            rm -rf wonderWhy
+          fi
+
       - name: Check out application code
+        if: steps.qa_zip.outputs.usable != 'true'
         uses: actions/checkout@v5
         with:
           repository: WonderWhyDev/wonderWhy
@@ -67,8 +94,10 @@ jobs:
 
       # The public marketing site lives outside the monorepo (12 MB of binary
       # content no application code imports). Tracks main rather than a pinned
-      # ref on purpose: a copy fix should ship without a wonderWhy commit.
+      # ref on purpose: a copy fix should ship without a wonderWhy commit. Prod
+      # ships the pages as they were when QA built the zip.
       - name: Check out public site assets
+        if: steps.qa_zip.outputs.usable != 'true'
         uses: actions/checkout@v5
         with:
           repository: WonderWhyDev/web-app-assets
@@ -77,6 +106,25 @@ jobs:
           fetch-depth: 1
 
       - uses: ./steps/.github/actions/build_web
+        if: steps.qa_zip.outputs.usable != 'true'
+
+      # Only the web zip: the website serves what is in it to anybody, after the
+      # hidden files are out. Never upload the backend package: artifacts of a
+      # public repo are public, and it holds server code and secrets.
+      - name: Take hidden files out of the web zip
+        if: inputs.environment == 'qa'
+        run: bash .github/web_zip/strip_hidden.sh wonderWhy/webDeploy.zip
+
+      - name: Keep the web zip for prod
+        if: inputs.environment == 'qa'
+        uses: actions/upload-artifact@v6
+        with:
+          name: web-${{ inputs.versionToBuild }}
+          path: wonderWhy/webDeploy.zip
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
 
       - uses: ./steps/.github/actions/ship_web
         with:
