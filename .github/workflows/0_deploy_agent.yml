@@ -126,6 +126,39 @@ jobs:
       AWS_SECRET_KEY: ${{ secrets.AWS_SECRET_KEY }}
       AWS_REGION: ${{ secrets.AWS_REGION }}
 
+  # The verdict, with the same needs as the prod jobs. wonderWhy trusts the job's
+  # success together with the commit SHA in its name.
+  qa_passed_agents:
+    name: qa_passed agents ${{ needs.verify.outputs.version }}
+    needs: [verify, deploy_qa, deploy_qa_image]
+    if: ${{ !inputs.tests_only }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: echo "Agents passed QA"
+
+  # Marks the wonderWhy commit "QA agents", also after a failure, a skip or a cancel.
+  # Never put a prod job in its needs: an approval can take days. Keep the job id
+  # "report" without a name: wonderWhy reads the verdict once it has started.
+  report:
+    needs: [verify, deploy_qa, deploy_qa_image, qa_passed_agents]
+    if: ${{ always() && !inputs.tests_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Mark the wonderWhy commit
+        env:
+          GH_TOKEN: ${{ secrets.QA_REPORT_KEY }}
+          MARK: QA agents
+          SHA: ${{ needs.verify.outputs.version }}
+          BRANCH: ${{ inputs.branch }}
+          RESULT: ${{ needs.qa_passed_agents.result }}
+        run: bash .github/report/report.sh
+
   # Prod starts only when every agent passed QA.
   deploy_prod:
     needs: [verify, deploy_qa, deploy_qa_image]

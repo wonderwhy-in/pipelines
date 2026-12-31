@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Tests for report.sh: how a Deploy run went -> the commit status "QA app".
+# Tests for report.sh: how a deploy run went -> the commit status "QA app",
+# "QA agents" or "QA connector".
 # gh and sleep are fakes on PATH.
 #
 #   bash .github/report/report.test.sh
@@ -116,6 +117,40 @@ is "3 errors: red" "$CODE $(calls)" "1 3"
 case "$OUT" in *"::error::"*) ok "says the commit is not marked" ;; *) bad "message: $OUT" ;; esac
 report "502 ok"
 is "a server error is tried again" "$CODE $(calls)" "0 2"
+
+echo "agents and connector"
+# What their report jobs send: no app ticks, one verdict result.
+one() { # <answers> <mark> <result> [VAR=value ...]
+  local answers=$1 mark=$2 result=$3
+  shift 3
+  report "$answers" MARK="$mark" RESULT="$result" BACKEND= WEB= BACKEND_RESULT= WEB_RESULT= "$@"
+}
+for app in agents connector; do
+  one ok "QA $app" success
+  marked "$app passed" success "$app passed"
+  is "$app: context" "$(sent context)" "QA $app"
+  is "$app: on the commit" "$(grep '^repos/' "$TMP/calls")" "repos/WonderWhyDev/wonderWhy/statuses/$SHA1"
+  for result in failure cancelled skipped ""; do
+    one ok "QA $app" "$result"
+    marked "$app, verdict '$result': not passed" failure "$app not passed"
+  done
+  one ok "QA $app" skipped SHA= BRANCH="$SHA2"
+  is "$app: verify failed, full SHA as input" "$(sent state) $(grep '^repos/' "$TMP/calls")" \
+    "failure repos/WonderWhyDev/wonderWhy/statuses/$SHA2"
+  one ok "QA $app" skipped SHA= BRANCH=main
+  is "$app: no SHA: exit 0, no call" "$CODE $(calls)" "0 0"
+done
+one 401 "QA agents" success
+is "a refused key is red after one call" "$CODE $(calls)" "1 1"
+for mark in "QA other" "qa agents" "QA app, QA agents" "ci/build"; do
+  one ok "$mark" success
+  is "unknown mark '$mark': red, no call" "$CODE $(calls)" "1 0"
+done
+case "$OUT" in *"::error::MARK is not one of"*) ok "and says why" ;; *) bad "message: $OUT" ;; esac
+one ok "QA other" success SHA= BRANCH=main
+is "unknown mark without a SHA: red too" "$CODE $(calls)" "1 0"
+report ok MARK="QA app"
+marked "\"QA app\" by name is the app mark" success "backend passed, web passed"
 
 echo "all runs above"
 is "the key was never printed" "$LEAKED" 0

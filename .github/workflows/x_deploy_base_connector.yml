@@ -18,9 +18,10 @@ on:
         required: true
         type: string
 
-# One deploy per environment at a time.
+# QA: one deploy at a time. Prod: the run id is in the group, so a run nobody approves
+# does not block later ones; wonderWhy allows only one prod deploy at a time.
 concurrency:
-  group: deploy-connector-${{ inputs.environment }}
+  group: deploy-connector-${{ inputs.environment }}${{ inputs.environment == 'magnum' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: false
 
 jobs:

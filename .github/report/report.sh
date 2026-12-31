@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
-# Marks a wonderWhy commit with how QA went in this Deploy run: commit status
-# "QA app", success or failure. Run by the report job of 0_deploy.yml.
+# Marks a wonderWhy commit with how QA went in this run: a commit status,
+# success or failure. Run by the report job of 0_deploy.yml ("QA app"),
+# 0_deploy_agent.yml ("QA agents") and 0_deploy_connector.yml ("QA connector").
 #
 # From the environment:
 #   GH_TOKEN        QA_REPORT_KEY: may only write wonderWhy commit statuses
-#   SHA             the commit, from the resolve job (empty when resolve failed)
+#   MARK            name of the status; empty means "QA app"
+#   SHA             the commit, from the run's first job (empty when that failed)
 #   BRANCH          the run's branch input, used when it is a full SHA itself
+# For "QA app":
 #   BACKEND, WEB    "true" when the app is ticked
 #   BACKEND_RESULT  result of the job qa_passed_backend
 #   WEB_RESULT      result of the job qa_passed_web
+# For "QA agents" and "QA connector":
+#   RESULT          result of the job qa_passed_agents or qa_passed_connector
 #   GITHUB_RUN_ID   set by GitHub
 set -euo pipefail
-
-sha=${SHA:-${BRANCH:-}}
-if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-  echo "No commit to mark: this run did not turn its branch into a commit SHA."
-  exit 0
-fi
 
 # success only when every ticked app passed. An unticked app does not count.
 state=success
@@ -30,8 +29,27 @@ add_app() { # <app> <ticked> <result of its qa_passed job>
   fi
   description="${description:+$description, }$1 $word"
 }
-add_app backend "${BACKEND:-}" "${BACKEND_RESULT:-}"
-add_app web "${WEB:-}" "${WEB_RESULT:-}"
+
+mark=${MARK:-QA app}
+case "$mark" in
+  "QA app")
+    add_app backend "${BACKEND:-}" "${BACKEND_RESULT:-}"
+    add_app web "${WEB:-}" "${WEB_RESULT:-}"
+    ;;
+  "QA agents") add_app agents true "${RESULT:-}" ;;
+  "QA connector") add_app connector true "${RESULT:-}" ;;
+  *)
+    echo "::error::MARK is not one of: QA app, QA agents, QA connector. Nothing is marked."
+    exit 1
+    ;;
+esac
+
+sha=${SHA:-${BRANCH:-}}
+if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "No commit to mark: this run did not turn its branch into a commit SHA."
+  exit 0
+fi
+
 if [ -z "$description" ]; then
   echo "No app is ticked, so nothing was tested: no mark."
   exit 0
@@ -45,8 +63,8 @@ fi
 link="https://github.com/wonderwhy-in/pipelines/actions/runs/$GITHUB_RUN_ID"
 for try in 1 2 3; do
   if out=$(gh api -X POST "repos/WonderWhyDev/wonderWhy/statuses/$sha" \
-    -f state="$state" -f context="QA app" -f description="$description" -f target_url="$link" 2>&1); then
-    echo "Marked $sha: QA app $state ($description)"
+    -f state="$state" -f context="$mark" -f description="$description" -f target_url="$link" 2>&1); then
+    echo "Marked $sha: $mark $state ($description)"
     exit 0
   fi
   echo "Try $try of 3 failed: $out"
@@ -56,5 +74,5 @@ for try in 1 2 3; do
   esac
   if [ "$try" -lt 3 ]; then sleep 5; fi
 done
-echo "::error::$sha is not marked (QA app $state). Check QA_REPORT_KEY, then re-run this job."
+echo "::error::$sha is not marked ($mark $state). Check QA_REPORT_KEY, then re-run this job."
 exit 1

@@ -100,6 +100,39 @@ jobs:
       environment: qa
     secrets: inherit
 
+  # The verdict, with the same needs as the prod job. wonderWhy trusts the job's
+  # success together with the commit SHA in its name.
+  qa_passed_connector:
+    name: qa_passed connector ${{ needs.verify.outputs.version }}
+    needs: [verify, deploy_qa]
+    if: ${{ !inputs.tests_only }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: echo "Connector passed QA"
+
+  # Marks the wonderWhy commit "QA connector", also after a failure, a skip or a cancel.
+  # Never put a prod job in its needs: an approval can take days. Keep the job id
+  # "report" without a name: wonderWhy reads the verdict once it has started.
+  report:
+    needs: [verify, deploy_qa, qa_passed_connector]
+    if: ${{ always() && !inputs.tests_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Mark the wonderWhy commit
+        env:
+          GH_TOKEN: ${{ secrets.QA_REPORT_KEY }}
+          MARK: QA connector
+          SHA: ${{ needs.verify.outputs.version }}
+          BRANCH: ${{ inputs.branch }}
+          RESULT: ${{ needs.qa_passed_connector.result }}
+        run: bash .github/report/report.sh
+
   # Prod starts only when QA passed, then waits for approval (environment magnum).
   deploy_prod:
     needs: [verify, deploy_qa]
