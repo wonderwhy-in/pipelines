@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for report.sh: how a deploy run went -> the commit status "QA app",
-# "QA agents" or "QA connector".
+# "QA agents", "QA connector", "QA mobile" or "Tests mobile".
 # gh and sleep are fakes on PATH.
 #
 #   bash .github/report/report.test.sh
@@ -118,14 +118,14 @@ case "$OUT" in *"::error::"*) ok "says the commit is not marked" ;; *) bad "mess
 report "502 ok"
 is "a server error is tried again" "$CODE $(calls)" "0 2"
 
-echo "agents and connector"
+echo "agents, connector and mobile"
 # What their report jobs send: no app ticks, one verdict result.
 one() { # <answers> <mark> <result> [VAR=value ...]
   local answers=$1 mark=$2 result=$3
   shift 3
   report "$answers" MARK="$mark" RESULT="$result" BACKEND= WEB= BACKEND_RESULT= WEB_RESULT= "$@"
 }
-for app in agents connector; do
+for app in agents connector mobile; do
   one ok "QA $app" success
   marked "$app passed" success "$app passed"
   is "$app: context" "$(sent context)" "QA $app"
@@ -140,9 +140,23 @@ for app in agents connector; do
   one ok "QA $app" skipped SHA= BRANCH=main
   is "$app: no SHA: exit 0, no call" "$CODE $(calls)" "0 0"
 done
+echo "the mobile tests"
+one ok "Tests mobile" success
+marked "tests passed: success" success "mobile passed"
+is "context" "$(sent context)" "Tests mobile"
+is "on the commit" "$(grep '^repos/' "$TMP/calls")" "repos/WonderWhyDev/wonderWhy/statuses/$SHA1"
+for result in failure cancelled skipped ""; do
+  one ok "Tests mobile" "$result"
+  is "verdict '$result': no mark at all" "$CODE $(calls)" "0 0"
+done
+one ok "Tests mobile" success SHA= BRANCH=main
+is "no SHA: exit 0, no call" "$CODE $(calls)" "0 0"
+one 401 "Tests mobile" success
+is "a refused key is red" "$CODE $(calls)" "1 1"
+
 one 401 "QA agents" success
 is "a refused key is red after one call" "$CODE $(calls)" "1 1"
-for mark in "QA other" "qa agents" "QA app, QA agents" "ci/build"; do
+for mark in "QA other" "qa agents" "QA app, QA agents" "Tests app" "ci/build"; do
   one ok "$mark" success
   is "unknown mark '$mark': red, no call" "$CODE $(calls)" "1 0"
 done

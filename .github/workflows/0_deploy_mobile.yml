@@ -10,7 +10,7 @@ on:
         type: string
         default: main
   # 1_Branch_Check calls this with tests_only: true: lint, unit tests and the
-  # Android E2E run; nothing goes to the stores.
+  # Android E2E run; nothing is marked and nothing goes to the stores.
   # A manual run has no tests_only input, and !null is true, so it deploys as before.
   workflow_call:
     inputs:
@@ -135,9 +135,10 @@ jobs:
   #   - driver_check: Driver Check, getting in then leaving, for a normal
   #                   company (seed_driver_check.dart)
   # android_suite_plan picks them (all, or the ones the "only" input names).
-  # Runs alongside lint and unit_test — it does not wait for lint. It does NOT gate the beta deploys (beta ships to testers
-  # regardless); it gates the two production promotions — a red leg blocks
-  # promote_android/promote_ios.
+  # Runs alongside lint and unit_test — it does not wait for lint. A red leg
+  # blocks the betas (see tests_passed_mobile) and so the store promotions too.
+  # The journeys exercise the shared Dart business logic (dashboards, routing,
+  # API layer), not the Android shell, so they gate iOS as well.
   #
   # Topology: the backend stack runs in docker with nginx published on :80. The
   # emulator runs on the same runner and reaches it through
@@ -703,9 +704,48 @@ jobs:
           docker compose $COMPOSE_FILES -p $PROJECT logs --since 10m \
             backend mock-server nginx kratos || true
 
+  # The jobs from here on spell out their if: with the default one, a skipped
+  # job anywhere above (android_e2e with no leg to run) skips them too.
+  # wonderWhy reads tests_passed_mobile, the betas (job ids beta_*) and
+  # qa_passed_mobile, and takes jobs named promote_* for the store ones.
+
+  # Every test passed. "only" leaves tests out, so it never passes with it.
+  tests_passed_mobile:
+    name: tests_passed mobile ${{ needs.find_latest_version.outputs.latest_version }}
+    needs: [find_latest_version, lint, unit_test, android_e2e, android_suites]
+    if: >-
+      ${{ !cancelled() && !inputs.tests_only && !inputs.only
+      && needs.lint.result == 'success' && needs.unit_test.result == 'success'
+      && needs.android_suites.result == 'success'
+      && (needs.android_e2e.result == 'success' || needs.android_e2e.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: echo "Mobile tests passed"
+
+  # Marks the wonderWhy commit "Tests mobile": wonderWhy then approves the betas.
+  report_tests:
+    needs: [find_latest_version, tests_passed_mobile]
+    if: ${{ !cancelled() && !inputs.tests_only && needs.tests_passed_mobile.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Mark the wonderWhy commit
+        env:
+          GH_TOKEN: ${{ secrets.QA_REPORT_KEY }}
+          MARK: Tests mobile
+          SHA: ${{ needs.find_latest_version.outputs.latest_version }}
+          BRANCH: ${{ inputs.branch }}
+          RESULT: ${{ needs.tests_passed_mobile.result }}
+        run: bash .github/report/report.sh
+
   beta_android:
-    needs: [find_latest_version, lint, unit_test]
-    if: ${{ !inputs.tests_only }}
+    needs: [find_latest_version, lint, unit_test, tests_passed_mobile]
+    if: ${{ !cancelled() && !inputs.tests_only && needs.tests_passed_mobile.result == 'success' }}
     uses: ./.github/workflows/x_deploy_base_mobile_android.yml
     with:
       versionToBuild: ${{ needs.find_latest_version.outputs.latest_version }}
@@ -719,8 +759,8 @@ jobs:
       GCP_JSON_KEY: ${{ secrets.GCP_JSON_KEY }}
 
   beta_ios:
-    needs: [find_latest_version, lint, unit_test]
-    if: ${{ !inputs.tests_only }}
+    needs: [find_latest_version, lint, unit_test, tests_passed_mobile]
+    if: ${{ !cancelled() && !inputs.tests_only && needs.tests_passed_mobile.result == 'success' }}
     uses: ./.github/workflows/x_deploy_base_mobile_ios.yml
     with:
       versionToBuild: ${{ needs.find_latest_version.outputs.latest_version }}
@@ -735,9 +775,47 @@ jobs:
       MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
       MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
 
+  # Both betas are out.
+  qa_passed_mobile:
+    name: qa_passed mobile ${{ needs.find_latest_version.outputs.latest_version }}
+    needs: [find_latest_version, beta_android, beta_ios]
+    if: >-
+      ${{ !cancelled() && !inputs.tests_only
+      && needs.beta_android.result == 'success' && needs.beta_ios.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: echo "Mobile passed QA"
+
+  # Marks the wonderWhy commit "QA mobile", also after a failure, a skip or a cancel.
+  # Never put a promote job in its needs: an approval can take days. Keep the job id
+  # "report" without a name: wonderWhy reads the verdict once it has started.
+  report:
+    needs: [find_latest_version, tests_passed_mobile, beta_android, beta_ios, qa_passed_mobile]
+    if: ${{ always() && !inputs.tests_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Mark the wonderWhy commit
+        env:
+          GH_TOKEN: ${{ secrets.QA_REPORT_KEY }}
+          MARK: QA mobile
+          SHA: ${{ needs.find_latest_version.outputs.latest_version }}
+          BRANCH: ${{ inputs.branch }}
+          RESULT: ${{ needs.qa_passed_mobile.result }}
+        run: bash .github/report/report.sh
+
+  # The stores. BOTH need BOTH betas: one approval takes every job of the run that
+  # waits for magnum, so no promote job may wait while a beta can still wait.
   promote_android:
-    needs: [find_latest_version, beta_android, android_e2e, android_suites]
-    if: ${{ !inputs.tests_only }}
+    needs: [find_latest_version, beta_android, beta_ios, android_e2e, android_suites]
+    if: >-
+      ${{ !cancelled() && !inputs.tests_only
+      && needs.beta_android.result == 'success' && needs.beta_ios.result == 'success' }}
     uses: ./.github/workflows/x_deploy_base_mobile_android.yml
     with:
       versionToBuild: ${{ needs.find_latest_version.outputs.latest_version }}
@@ -750,12 +828,11 @@ jobs:
       KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
       GCP_JSON_KEY: ${{ secrets.GCP_JSON_KEY }}
 
-  # android_e2e gates the iOS production promotion too: the journeys exercise the
-  # shared Dart business logic (dashboards, routing, API layer), not the Android
-  # shell, so a failure there means the iOS build is broken in the same way.
   promote_ios:
-    needs: [find_latest_version, beta_ios, android_e2e, android_suites]
-    if: ${{ !inputs.tests_only }}
+    needs: [find_latest_version, beta_android, beta_ios, android_e2e, android_suites]
+    if: >-
+      ${{ !cancelled() && !inputs.tests_only
+      && needs.beta_android.result == 'success' && needs.beta_ios.result == 'success' }}
     uses: ./.github/workflows/x_deploy_base_mobile_ios.yml
     with:
       versionToBuild: ${{ needs.find_latest_version.outputs.latest_version }}

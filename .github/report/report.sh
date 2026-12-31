@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Marks a wonderWhy commit with how QA went in this run: a commit status,
 # success or failure. Run by the report job of 0_deploy.yml ("QA app"),
-# 0_deploy_agent.yml ("QA agents") and 0_deploy_connector.yml ("QA connector").
+# 0_deploy_agent.yml ("QA agents"), 0_deploy_connector.yml ("QA connector") and
+# 0_deploy_mobile.yml ("QA mobile"; its job report_tests: "Tests mobile").
 #
 # From the environment:
 #   GH_TOKEN        QA_REPORT_KEY: may only write wonderWhy commit statuses
@@ -12,8 +13,9 @@
 #   BACKEND, WEB    "true" when the app is ticked
 #   BACKEND_RESULT  result of the job qa_passed_backend
 #   WEB_RESULT      result of the job qa_passed_web
-# For "QA agents" and "QA connector":
-#   RESULT          result of the job qa_passed_agents or qa_passed_connector
+# For the other marks:
+#   RESULT          result of the job qa_passed_agents, qa_passed_connector,
+#                   qa_passed_mobile or (Tests mobile) tests_passed_mobile
 #   GITHUB_RUN_ID   set by GitHub
 set -euo pipefail
 
@@ -38,8 +40,17 @@ case "$mark" in
     ;;
   "QA agents") add_app agents true "${RESULT:-}" ;;
   "QA connector") add_app connector true "${RESULT:-}" ;;
+  "QA mobile") add_app mobile true "${RESULT:-}" ;;
+  "Tests mobile")
+    # Success only: wonderWhy approves the betas on this mark.
+    if [ "${RESULT:-}" != success ]; then
+      echo "The tests did not all pass: no mark."
+      exit 0
+    fi
+    add_app mobile true success
+    ;;
   *)
-    echo "::error::MARK is not one of: QA app, QA agents, QA connector. Nothing is marked."
+    echo "::error::MARK is not one of: QA app, QA agents, QA connector, QA mobile, Tests mobile. Nothing is marked."
     exit 1
     ;;
 esac
