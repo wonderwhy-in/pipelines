@@ -40,9 +40,7 @@ runs:
   steps:
     - name: Get Runner IP
       shell: bash
-      run: |
-        IP_ADDRESS=$(curl -s https://api.ipify.org)
-        echo "IP_ADDRESS=$IP_ADDRESS" >> $GITHUB_ENV
+      run: bash "$GITHUB_ACTION_PATH/runner_ip.sh"
 
     - name: Configure AWS CLI
       uses: aws-actions/configure-aws-credentials@v2
@@ -55,7 +53,6 @@ runs:
       shell: bash
       run: |
         SECURITY_GROUP_ID="${{ inputs.securityGroupId }}"
-        IP_ADDRESS=${{ env.IP_ADDRESS }}
         aws ec2 authorize-security-group-ingress \
           --group-id $SECURITY_GROUP_ID \
           --protocol tcp \

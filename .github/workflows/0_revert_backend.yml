@@ -15,10 +15,12 @@ jobs:
     environment:
       name: ${{ inputs.target_env == 'prod' && 'magnum' || 'qa' }}
     steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/actions/copy_to_ec2
+
       - name: Get Runner IP
-        run: |
-          IP_ADDRESS=$(curl -s https://api.ipify.org)
-          echo "IP_ADDRESS=$IP_ADDRESS" >> $GITHUB_ENV
+        run: bash .github/actions/copy_to_ec2/runner_ip.sh
 
       - name: Configure AWS CLI
         uses: aws-actions/configure-aws-credentials@v2
